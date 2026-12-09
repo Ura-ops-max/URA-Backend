@@ -4,6 +4,7 @@ import { AuthenticationError, NotFoundError } from '@/utils/errors';
 import { asyncHandler } from '@/middleware/errorHandler';
 import { HTTP_STATUS } from '@/constants';
 import { Business } from '@/models/business-model';
+import { geocodeAddress, isInNigeria } from '@/services/geocode.service';
 import { trackEvent } from '@/services/track-event.service';
 import { Post } from '@/models/post-model';
 import { Product, VISIBLE_PRODUCT } from '@/models/product-model';
@@ -64,6 +65,35 @@ export const updateProfile = asyncHandler(async (req: Request, res: Response): P
   res.status(200).json({ success: true, user });
 });
 
+const addressText = (a: any) =>
+  [a?.fullAddress, a?.city, a?.state]
+    .map(v => String(v ?? '').trim())
+    .filter(Boolean)
+    .join(', ');
+
+/** Fire-and-forget: map point for the shop's address (never blocks a save). */
+function refreshShopLocation(before: any, after: any) {
+  const text = addressText(after.address);
+  if (!text || !after.address?.fullAddress) return;
+  const changed = addressText(before?.address) !== text;
+  const [lng, lat] = after.location?.coordinates ?? [];
+  if (!changed && isInNigeria(lat, lng)) return;
+  geocodeAddress(text)
+    .then(found => {
+      if (!found) return;
+      return Business.updateOne(
+        { _id: after._id },
+        {
+          $set: {
+            location: { type: 'Point', coordinates: [found.lng, found.lat] },
+            locationSource: 'address',
+          },
+        }
+      );
+    })
+    .catch(e => console.warn('[business] location lookup failed:', (e as Error).message));
+}
+
 export const updateBusiness = asyncHandler(async (req: Request, res: Response): Promise<void> => {
   const userId = getAuthUserId(req);
   if (!userId) throw new AuthenticationError('User not authenticated');
@@ -87,6 +117,8 @@ export const updateBusiness = asyncHandler(async (req: Request, res: Response): 
     hasPhysicalStore,
     showStreetAddress,
     showOnGoogle,
+    latitude,
+    longitude,
   } = req.body;
 
   // Use dot-notation and only include fields that were actually sent.
@@ -119,6 +151,21 @@ export const updateBusiness = asyncHandler(async (req: Request, res: Response): 
   setIfPresent('address.state', state);
   setIfPresent('address.country', country);
 
+  // The shop's exact spot from the seller's phone: what couriers collect from.
+  const pinned = latitude != null && longitude != null;
+  if (pinned) {
+    if (!isInNigeria(latitude, longitude)) {
+      res.status(400).json({ success: false, message: 'That location is outside Nigeria.' });
+      return;
+    }
+    updateData.location = { type: 'Point', coordinates: [Number(longitude), Number(latitude)] };
+    updateData.locationSource = 'gps';
+  }
+
+  const before = await Business.findOne({ owner: userId })
+    .select('address location locationSource')
+    .lean();
+
   const business = await Business.findOneAndUpdate(
     { owner: userId },
     { $set: updateData },
@@ -126,6 +173,10 @@ export const updateBusiness = asyncHandler(async (req: Request, res: Response): 
   );
 
   if (!business) throw new NotFoundError('Business profile not found');
+
+  // No pin sent: when the address text changed (or there is no location yet),
+  // look the address up in the background so couriers can find the shop.
+  if (!pinned) refreshShopLocation(before, business);
 
   // 🚨 TRACK EVENT: Business Info Updated
   await trackEvent({

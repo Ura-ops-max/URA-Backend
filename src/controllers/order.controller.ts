@@ -129,6 +129,10 @@ export const createOrderFromCart = async (req: Request, res: Response) => {
         deliveryFee,
         deliveryMethod: deliveryMethod === 'delivery' ? 'delivery' : 'pickup',
         paymentType,
+        // The courier the buyer picked at checkout (optional).
+        ...(req.body.deliveryProvider === 'chowdeck' || req.body.deliveryProvider === 'fez'
+          ? { provider: req.body.deliveryProvider }
+          : {}),
       }
     );
     return res

@@ -16,7 +16,8 @@ import {
   normaliseChowdeckTracking,
   normaliseFezTracking,
   PROVIDER_NAME,
-  quoteDelivery,
+  quoteDeliveryOptions,
+  type DeliveryQuote,
   STATUS_LABEL,
   type DeliveryStatus,
 } from '@/services/courier.service';
@@ -78,7 +79,8 @@ export const deliveryCost = asyncHandler(async (req: Request, res: Response): Pr
   }
 
   try {
-    const quote = await quoteDelivery({
+    // Every courier that can take this route; the buyer picks one at checkout.
+    const options = await quoteDeliveryOptions({
       shop: business,
       pickUpState: String(pickUpState),
       dropoff: {
@@ -90,15 +92,20 @@ export const deliveryCost = asyncHandler(async (req: Request, res: Response): Pr
       },
       ...(weight != null ? { weight: Number(weight) } : {}),
     });
-    const extra = {
-      provider: quote.provider,
-      providerName: PROVIDER_NAME[quote.provider],
-      ...(quote.eta ? { eta: quote.eta } : {}),
-    };
+    const describe = (q: DeliveryQuote) => ({
+      provider: q.provider,
+      providerName: PROVIDER_NAME[q.provider],
+      totalCost: q.totalCost,
+      ...(q.eta ? { eta: q.eta } : {}),
+    });
+    // The top-level fields stay as before (the first option: Chowdeck when it
+    // can, otherwise Fez), so older apps keep working. `options` lists all.
+    const quote = options[0]!;
+    const extra = { ...describe(quote), options: options.map(describe) };
     // Nest under `data` — the frontend reads `response.data.data`.
     const data = quote.fez
       ? { ...quote.fez, ...extra }
-      : { cost: quote.totalCost, vat: 0, totalCost: quote.totalCost, state, ...extra };
+      : { cost: quote.totalCost, vat: 0, state, ...extra };
     res.status(200).json({ success: true, data });
   } catch (err) {
     handleFezError(res, err);

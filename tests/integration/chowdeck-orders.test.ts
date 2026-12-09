@@ -136,6 +136,28 @@ describe('checkout', () => {
     expect(o).toMatchObject({ deliveryProvider: 'fez', deliveryFee: 3225, fezCost: 3225 });
     expect(chowdeck.quote).not.toHaveBeenCalled();
   });
+
+  const lagosAddress = { fullAddress: '1 Admiralty Way', city: 'Lekki', state: 'Lagos', phone: '08022222222', latitude: 6.44, longitude: 3.47 };
+
+  it('the buyer picked Fez on a Chowdeck route: Fez, Chowdeck not asked', async () => {
+    const s = await scene();
+    await Cart.create({ user: s.buyer._id, items: [{ product: s.product._id, quantity: 1 }] });
+    const r = await checkoutFromCart(String(s.buyer._id), lagosAddress, 'card', undefined, undefined, { deliveryMethod: 'delivery', provider: 'fez' });
+    const o: any = await Order.findById(r.order._id).lean();
+    expect(o).toMatchObject({ deliveryProvider: 'fez', deliveryFee: 3225, fezCost: 3225 });
+    expect(chowdeck.quote).not.toHaveBeenCalled();
+  });
+
+  it('the buyer picked Chowdeck and it fails: an error, never a silent switch to Fez', async () => {
+    const s = await scene();
+    await Cart.create({ user: s.buyer._id, items: [{ product: s.product._id, quantity: 1 }] });
+    chowdeck.quote.mockRejectedValue(new ChowdeckError('Could not find coordinates for source address', 400));
+    await expect(
+      checkoutFromCart(String(s.buyer._id), lagosAddress, 'card', undefined, undefined, { deliveryMethod: 'delivery', provider: 'chowdeck' })
+    ).rejects.toMatchObject({ status: 422, message: expect.stringMatching(/choose another delivery option/) });
+    expect(fez.cost).not.toHaveBeenCalled();
+    expect(await Order.countDocuments({})).toBe(0);
+  });
 });
 
 describe('markOrderReady', () => {

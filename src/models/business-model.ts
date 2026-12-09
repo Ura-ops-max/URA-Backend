@@ -55,6 +55,8 @@ export interface IBusiness extends Document {
   /** Last real content edit (not likes or follows). For sitemap lastmod. */
   contentUpdatedAt?: Date;
   location?: IPoint;
+  /** Where `location` came from: the seller's phone (gps) or an address lookup. */
+  locationSource?: 'gps' | 'address';
   operatingHours: IOperatingHour[];
   followers: Types.ObjectId[];
   likes: Types.ObjectId[]; // Added to match schema
@@ -106,6 +108,7 @@ const businessSchema = new Schema<IBusiness>(
         type: [Number], // [longitude, latitude]
       },
     },
+    locationSource: { type: String, enum: ['gps', 'address'] },
     operatingHours: [
       {
         day: { type: String },

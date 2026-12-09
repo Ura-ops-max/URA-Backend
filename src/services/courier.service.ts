@@ -6,11 +6,14 @@ import {
   type DeliveryCostResult,
 } from '@/services/fez.service';
 import {
+  ChowdeckError,
   cancelChowdeckDelivery,
   getChowdeckQuote,
   isChowdeckConfigured,
   type ChowdeckPlace,
 } from '@/services/chowdeck.service';
+import { geocodeAddress, isInNigeria } from '@/services/geocode.service';
+import { Business } from '@/models/business-model';
 
 // ─────────────────────────────────────────────────────────────
 // Which courier delivers an order, and one tracking format for both.
@@ -78,6 +81,7 @@ export function chooseCourier(shop: PlaceNames, buyer: PlaceNames): CourierProvi
 // ─── Quote (checkout and POST /delivery/cost use the same one) ─
 
 export interface ShopForQuote {
+  _id?: unknown;
   address?: { fullAddress?: string; city?: string; state?: string } | null;
   location?: { coordinates?: number[] } | null;
 }
@@ -108,67 +112,150 @@ export function shopPlace(shop: ShopForQuote): ChowdeckPlace {
   const [lng, lat] = shop.location?.coordinates ?? [];
   return {
     address: joinAddress(shop.address?.fullAddress, shop.address?.city, shop.address?.state),
-    ...(Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : {}),
+    // New shops are created at [0, 0]: that is "no location", not the sea.
+    ...(isInNigeria(lat, lng) ? { lat: Number(lat), lng: Number(lng) } : {}),
   };
 }
 
 export function dropoffPlace(d: DropoffForQuote): ChowdeckPlace {
   return {
     address: joinAddress(d.fullAddress, d.city, d.state),
-    ...(Number.isFinite(Number(d.latitude)) &&
-    Number.isFinite(Number(d.longitude)) &&
-    d.latitude != null &&
-    d.longitude != null
+    ...(isInNigeria(d.latitude, d.longitude)
       ? { lat: Number(d.latitude), lng: Number(d.longitude) }
       : {}),
   };
 }
 
 /**
- * Price a delivery with the right courier. Chowdeck when the rule says so
- * and its quote works; otherwise Fez (which throws as today if Fez can't).
+ * Chowdeck can only price a trip between two map points it can find. When a
+ * place has no coordinates, look its address up (Google, when configured);
+ * otherwise the address text is sent as before.
  */
-export async function quoteDelivery(opts: {
+async function withCoords(place: ChowdeckPlace): Promise<ChowdeckPlace> {
+  if (place.lat != null && place.lng != null) return place;
+  const found = await geocodeAddress(place.address);
+  return found ? { ...place, lat: found.lat, lng: found.lng } : place;
+}
+
+/** Remember a looked-up shop location, so later quotes skip the lookup. */
+function saveShopLocation(shop: ShopForQuote, p: ChowdeckPlace) {
+  if (!shop._id || p.lat == null || p.lng == null) return;
+  Business.updateOne(
+    { _id: shop._id, locationSource: { $ne: 'gps' } },
+    {
+      $set: {
+        location: { type: 'Point', coordinates: [p.lng, p.lat] },
+        locationSource: 'address',
+      },
+    }
+  ).catch(e => console.warn('[courier] could not save shop location:', (e as Error).message));
+}
+
+/**
+ * Pickup and drop-off for Chowdeck, with map points looked up where missing
+ * (checkout and booking use the same places, so the prices match).
+ */
+export async function chowdeckPlaces(
+  shop: ShopForQuote,
+  dropoffInput: DropoffForQuote
+): Promise<{ pickup: ChowdeckPlace; dropoff: ChowdeckPlace }> {
+  const knownPickup = shopPlace(shop);
+  const [pickup, dropoff] = await Promise.all([
+    withCoords(knownPickup),
+    withCoords(dropoffPlace(dropoffInput)),
+  ]);
+  if (knownPickup.lat == null && pickup.lat != null) saveShopLocation(shop, pickup);
+  return { pickup, dropoff };
+}
+
+export interface QuoteInput {
   shop: ShopForQuote | null;
   dropoff: DropoffForQuote;
   pickUpState?: string;
   orderValueNaira?: number;
   weight?: number;
-}): Promise<DeliveryQuote> {
+}
+
+/** Can Chowdeck take this route at all (settings, same service area, a pickup)? */
+function chowdeckEligible(opts: QuoteInput): boolean {
   const shop = opts.shop ?? {};
-  // Chowdeck needs a pickup address or location from the shop's profile.
   const pickup = shopPlace(shop);
   const canPickUp = Boolean(pickup.address) || pickup.lat != null;
-  const courier = !canPickUp
-    ? 'fez'
-    : chooseCourier(
-        { city: shop.address?.city, state: shop.address?.state ?? opts.pickUpState },
-        { city: opts.dropoff.city, state: opts.dropoff.state }
-      );
+  return (
+    canPickUp &&
+    chooseCourier(
+      { city: shop.address?.city, state: shop.address?.state ?? opts.pickUpState },
+      { city: opts.dropoff.city, state: opts.dropoff.state }
+    ) === 'chowdeck'
+  );
+}
 
-  if (courier === 'chowdeck') {
-    try {
-      const q = await getChowdeckQuote({
-        pickup,
-        dropoff: dropoffPlace(opts.dropoff),
-        ...(opts.orderValueNaira ? { orderValueNaira: opts.orderValueNaira } : {}),
-      });
-      return { provider: 'chowdeck', totalCost: q.totalNaira, eta: 'Same day' };
-    } catch (e) {
-      console.warn('[courier] Chowdeck quote failed, using Fez:', (e as Error).message);
-    }
+/** A Chowdeck price for this route. Throws if Chowdeck can't take it. */
+export async function quoteChowdeck(opts: QuoteInput): Promise<DeliveryQuote> {
+  if (!chowdeckEligible(opts)) {
+    throw new ChowdeckError('Chowdeck does not deliver this route.', 422);
   }
+  const { pickup, dropoff } = await chowdeckPlaces(opts.shop ?? {}, opts.dropoff);
+  const q = await getChowdeckQuote({
+    pickup,
+    dropoff,
+    ...(opts.orderValueNaira ? { orderValueNaira: opts.orderValueNaira } : {}),
+  });
+  return { provider: 'chowdeck', totalCost: q.totalNaira, eta: 'Same day' };
+}
 
-  // Only possible once Chowdeck is on: a route it can't take, and no Fez.
-  if (!isFezConfigured())
+/** A Fez price for this route (today's behaviour). Throws if Fez can't. */
+export async function quoteFez(opts: QuoteInput): Promise<DeliveryQuote> {
+  if (!isFezConfigured()) {
     throw new FezError('Delivery is not available for this address yet.', 503);
-  const pickUpState = opts.pickUpState ?? shop.address?.state;
+  }
+  const pickUpState = opts.pickUpState ?? opts.shop?.address?.state;
   const fez = await getDeliveryCost({
     state: opts.dropoff.state,
     ...(pickUpState ? { pickUpState } : {}),
     ...(opts.weight != null ? { weight: opts.weight } : {}),
   });
   return { provider: 'fez', totalCost: fez.totalCost, fez };
+}
+
+/**
+ * Price a delivery. With `provider` (the buyer picked a courier), only that
+ * courier, and its error if it can't. Without: Chowdeck when the rule says so
+ * and its quote works, otherwise Fez (which throws as today if Fez can't).
+ */
+export async function quoteDelivery(
+  opts: QuoteInput & { provider?: CourierProvider }
+): Promise<DeliveryQuote> {
+  if (opts.provider === 'chowdeck') return quoteChowdeck(opts);
+  if (opts.provider === 'fez') return quoteFez(opts);
+
+  if (chowdeckEligible(opts)) {
+    try {
+      return await quoteChowdeck(opts);
+    } catch (e) {
+      console.warn('[courier] Chowdeck quote failed, using Fez:', (e as Error).message);
+    }
+  }
+  return quoteFez(opts);
+}
+
+/**
+ * Every courier that can deliver this route, so the buyer can choose.
+ * Chowdeck first when it can (same day). Throws the Fez error when none can.
+ */
+export async function quoteDeliveryOptions(opts: QuoteInput): Promise<DeliveryQuote[]> {
+  const [chowdeck, fez] = await Promise.allSettled([
+    chowdeckEligible(opts) ? quoteChowdeck(opts) : Promise.reject(new Error('not eligible')),
+    quoteFez(opts),
+  ]);
+  if (chowdeck.status === 'rejected' && chowdeckEligible(opts)) {
+    console.warn('[courier] Chowdeck quote failed:', (chowdeck.reason as Error)?.message);
+  }
+  const options = [chowdeck, fez]
+    .filter((r): r is PromiseFulfilledResult<DeliveryQuote> => r.status === 'fulfilled')
+    .map(r => r.value);
+  if (options.length === 0) throw (fez as PromiseRejectedResult).reason;
+  return options;
 }
 
 /** Can any courier deliver? (Fez, or Chowdeck when the route qualifies.) */
