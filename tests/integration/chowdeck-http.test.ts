@@ -107,15 +107,39 @@ describe('POST /delivery/cost', () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual({
       success: true,
-      data: { cost: 2100, vat: 0, totalCost: 2100, state: 'Lagos', provider: 'chowdeck', providerName: 'Chowdeck', eta: 'Same day' },
+      data: {
+        cost: 2100, vat: 0, totalCost: 2100, state: 'Lagos', provider: 'chowdeck', providerName: 'Chowdeck', eta: 'Same day',
+        options: [
+          { provider: 'chowdeck', providerName: 'Chowdeck', totalCost: 2100, eta: 'Same day' },
+          { provider: 'fez', providerName: 'Fez', totalCost: 3225 },
+        ],
+      },
     });
+  });
+
+  it('same city but Chowdeck can\'t price it: only Fez is offered', async () => {
+    chowdeck.quote.mockRejectedValue(new Error('Could not find coordinates for source address'));
+    const res = await cost({ state: 'Lagos', city: 'Lekki', businessId: String(shop._id) });
+    expect(res.body.data).toMatchObject({ provider: 'fez', totalCost: 3225 });
+    expect(res.body.data.options).toEqual([{ provider: 'fez', providerName: 'Fez', totalCost: 3225 }]);
+  });
+
+  it('Fez down but Chowdeck works: Chowdeck alone', async () => {
+    chowdeck.quote.mockResolvedValue({ feeId: 1, totalNaira: 2100 });
+    fez.cost.mockRejectedValue(new Error('Fez is down'));
+    const res = await cost({ state: 'Lagos', city: 'Lekki', businessId: String(shop._id) });
+    expect(res.status).toBe(200);
+    expect(res.body.data.options.map((o: any) => o.provider)).toEqual(['chowdeck']);
   });
 
   it('state alone (old apps): Fez, with all of today\'s fields plus provider', async () => {
     const res = await cost({ state: 'Oyo', businessId: String(shop._id) });
     expect(res.body).toEqual({
       success: true,
-      data: { cost: 3000, vat: 225, totalCost: 3225, state: 'Oyo', raw: { status: 'Success' }, provider: 'fez', providerName: 'Fez' },
+      data: {
+        cost: 3000, vat: 225, totalCost: 3225, state: 'Oyo', raw: { status: 'Success' }, provider: 'fez', providerName: 'Fez',
+        options: [{ provider: 'fez', providerName: 'Fez', totalCost: 3225 }],
+      },
     });
   });
 

@@ -10,6 +10,14 @@ jest.mock('@/services/fez.service', () => {
   return { ...actual, isFezConfigured: () => true, getDeliveryCost: (...a: any[]) => fezCost(...a) };
 });
 
+const geocode = jest.fn();
+jest.mock('@/services/geocode.service', () => {
+  const actual = jest.requireActual('@/services/geocode.service');
+  return { ...actual, geocodeAddress: (...a: any[]) => geocode(...a) };
+});
+const saveLocation = jest.fn(() => Promise.resolve());
+jest.mock('@/models/business-model', () => ({ Business: { updateOne: (...a: any[]) => (saveLocation as any)(...a) } }));
+
 import {
   chooseCourier,
   normaliseChowdeckStatus,
@@ -17,6 +25,7 @@ import {
   normalisePlace,
   parseChowdeckEvent,
   quoteDelivery,
+  quoteDeliveryOptions,
   sharedServiceArea,
 } from '@/services/courier.service';
 
@@ -27,6 +36,8 @@ beforeEach(() => {
   process.env.CHOWDECK_API_KEY = 'k';
   process.env.CHOWDECK_CITIES = 'Lagos, Abuja, Port Harcourt';
   chowdeckQuote.mockReset();
+  geocode.mockReset().mockResolvedValue(null);
+  saveLocation.mockReset().mockResolvedValue(undefined as never);
   fezCost.mockReset().mockResolvedValue({ cost: 3000, vat: 225, totalCost: 3225, state: 'Oyo', raw: { status: 'Success' } });
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 });
@@ -86,6 +97,63 @@ describe('quote with fallback', () => {
   });
   it('no shop address to collect from: Fez', async () => {
     const q = await quoteDelivery({ shop: null, pickUpState: 'Lagos', dropoff });
+    expect(q.provider).toBe('fez');
+    expect(chowdeckQuote).not.toHaveBeenCalled();
+  });
+});
+
+describe('map points', () => {
+  const dropoff = { state: 'Lagos', city: 'Lekki', fullAddress: '1 Admiralty Way' };
+  const shopNoPin = { _id: 'biz1', address: { fullAddress: '31 Allen Ave', city: 'Ikeja', state: 'Lagos' }, location: { coordinates: [0, 0] } };
+
+  it('no coordinates: addresses are looked up, and the shop\'s point is saved', async () => {
+    geocode.mockImplementation(async (a: string) => (a.startsWith('31 Allen') ? { lat: 6.6, lng: 3.35 } : { lat: 6.44, lng: 3.47 }));
+    chowdeckQuote.mockResolvedValue({ feeId: 7, totalNaira: 2100 });
+    await quoteDelivery({ shop: shopNoPin, dropoff, provider: 'chowdeck' });
+    expect(chowdeckQuote).toHaveBeenCalledWith({
+      pickup: { address: '31 Allen Ave, Ikeja, Lagos', lat: 6.6, lng: 3.35 },
+      dropoff: { address: '1 Admiralty Way, Lekki, Lagos', lat: 6.44, lng: 3.47 },
+    });
+    expect(saveLocation).toHaveBeenCalledWith(
+      { _id: 'biz1', locationSource: { $ne: 'gps' } },
+      { $set: { location: { type: 'Point', coordinates: [3.35, 6.6] }, locationSource: 'address' } }
+    );
+  });
+  it('lookup finds nothing: the address text is sent, as before', async () => {
+    chowdeckQuote.mockResolvedValue({ feeId: 7, totalNaira: 2100 });
+    await quoteDelivery({ shop: shopNoPin, dropoff, provider: 'chowdeck' });
+    expect(chowdeckQuote.mock.calls[0][0].pickup).toEqual({ address: '31 Allen Ave, Ikeja, Lagos' });
+    expect(saveLocation).not.toHaveBeenCalled();
+  });
+  it('a pinned shop is not looked up', async () => {
+    chowdeckQuote.mockResolvedValue({ feeId: 7, totalNaira: 2100 });
+    await quoteDelivery({ shop: lagosShop, dropoff: { ...dropoff, latitude: 6.44, longitude: 3.47 }, provider: 'chowdeck' });
+    expect(geocode).not.toHaveBeenCalled();
+  });
+});
+
+describe('both couriers (buyer picks)', () => {
+  const dropoff = { state: 'Lagos', city: 'Lekki', latitude: 6.44, longitude: 3.47 };
+  it('same city: Chowdeck and Fez, Chowdeck first', async () => {
+    chowdeckQuote.mockResolvedValue({ feeId: 7, totalNaira: 2100 });
+    const opts = await quoteDeliveryOptions({ shop: lagosShop, dropoff });
+    expect(opts.map(o => [o.provider, o.totalCost])).toEqual([['chowdeck', 2100], ['fez', 3225]]);
+  });
+  it('interstate: Fez only, Chowdeck not asked', async () => {
+    const opts = await quoteDeliveryOptions({ shop: lagosShop, dropoff: { state: 'Oyo', city: 'Ibadan' } });
+    expect(opts.map(o => o.provider)).toEqual(['fez']);
+    expect(chowdeckQuote).not.toHaveBeenCalled();
+  });
+  it('neither works: Fez\'s error', async () => {
+    chowdeckQuote.mockRejectedValue(new Error('no'));
+    fezCost.mockRejectedValue(new Error('Fez down'));
+    await expect(quoteDeliveryOptions({ shop: lagosShop, dropoff })).rejects.toThrow('Fez down');
+  });
+  it('picked Chowdeck on a route it does not serve: refused', async () => {
+    await expect(quoteDelivery({ shop: lagosShop, dropoff: { state: 'Oyo' }, provider: 'chowdeck' })).rejects.toThrow(/does not deliver/);
+  });
+  it('picked Fez on a Chowdeck route: Fez', async () => {
+    const q = await quoteDelivery({ shop: lagosShop, dropoff, provider: 'fez' });
     expect(q.provider).toBe('fez');
     expect(chowdeckQuote).not.toHaveBeenCalled();
   });

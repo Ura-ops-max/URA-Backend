@@ -19,10 +19,9 @@ import {
 } from '@/services/chowdeck.service';
 import {
   anyCourierConfigured,
-  dropoffPlace,
+  chowdeckPlaces,
   generateDeliveryPin,
   quoteDelivery,
-  shopPlace,
   type CourierProvider,
 } from '@/services/courier.service';
 import { notifyOrderEvent } from '@/services/order-events.service';
@@ -75,6 +74,8 @@ export async function checkoutFromCart(
     deliveryFee?: number;
     deliveryMethod?: 'delivery' | 'pickup';
     paymentType?: PaymentType;
+    /** The courier the buyer picked. Missing: the server picks (older apps). */
+    provider?: CourierProvider;
   }
 ): Promise<CheckoutResult> {
   // Shipping is only charged on the delivery option. The fee is priced by the
@@ -156,7 +157,8 @@ export async function checkoutFromCart(
   }
 
   // Price delivery on the server — never trust a fee from the browser.
-  // Chowdeck for same-city routes it serves, otherwise Fez (courier.service).
+  // The buyer's chosen courier; without one, Chowdeck for same-city routes it
+  // serves, otherwise Fez (courier.service).
   if (deliveryMethod === 'delivery') {
     if (!shippingAddress.state) {
       const err: any = new Error('Your delivery state is required.');
@@ -169,7 +171,7 @@ export async function checkoutFromCart(
       throw err;
     }
     const sellerBiz = await Business.findById(firstProduct?.business)
-      .select('address location')
+      .select('address location locationSource')
       .lean();
     try {
       const quote = await quoteDelivery({
@@ -182,12 +184,15 @@ export async function checkoutFromCart(
           longitude: shippingAddress.longitude ?? null,
         },
         orderValueNaira: totalAmount,
+        ...(delivery?.provider ? { provider: delivery.provider } : {}),
       });
       deliveryFee = Math.max(0, Math.round(Number(quote.totalCost) || 0));
       deliveryProvider = quote.provider;
     } catch (e: any) {
       const err: any = new Error(
-        e?.message || `Delivery to ${shippingAddress.state} isn't available right now.`
+        delivery?.provider === 'chowdeck'
+          ? "Chowdeck can't deliver to this address right now. Please choose another delivery option."
+          : e?.message || `Delivery to ${shippingAddress.state} isn't available right now.`
       );
       err.status = 422;
       throw err;
@@ -491,7 +496,9 @@ async function bookChowdeck(order: any): Promise<void> {
   }
   const [buyer, business] = await Promise.all([
     User.findById(order.user).select('firstName lastName email'),
-    Business.findById(order.business).select('businessName address location contact'),
+    Business.findById(order.business).select(
+      'businessName address location locationSource contact'
+    ),
   ]);
   const subtotal = order.items.reduce((sum: number, i: any) => sum + i.price * i.quantity, 0);
 
@@ -514,17 +521,14 @@ async function bookChowdeck(order: any): Promise<void> {
   const itemsText = order.items.map((i: any) => `${i.name} x${i.quantity}`).join(', ');
 
   try {
-    const quote = await getChowdeckQuote({
-      pickup: shopPlace(business as any),
-      dropoff: dropoffPlace({
-        state: order.shippingAddress?.state || '',
-        city: order.shippingAddress?.city,
-        fullAddress: order.shippingAddress?.fullAddress,
-        latitude: order.shippingAddress?.latitude ?? null,
-        longitude: order.shippingAddress?.longitude ?? null,
-      }),
-      orderValueNaira: subtotal,
+    const places = await chowdeckPlaces((business ?? {}) as any, {
+      state: order.shippingAddress?.state || '',
+      city: order.shippingAddress?.city,
+      fullAddress: order.shippingAddress?.fullAddress,
+      latitude: order.shippingAddress?.latitude ?? null,
+      longitude: order.shippingAddress?.longitude ?? null,
     });
+    const quote = await getChowdeckQuote({ ...places, orderValueNaira: subtotal });
 
     let booking;
     try {

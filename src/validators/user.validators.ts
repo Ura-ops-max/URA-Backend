@@ -55,6 +55,10 @@ export const userBusinessFields = {
   state: Joi.string().allow('', null).optional(),
   country: Joi.string().allow('', null).optional(),
   email: Joi.string().email().allow('', null).optional(),
+  // The shop's exact spot ("Use my current location"), for courier pickups.
+  // Both or neither.
+  latitude: Joi.number().min(-90).max(90).optional(),
+  longitude: Joi.number().min(-180).max(180).optional(),
   // Google visibility (all optional).
   area: Joi.string().max(80).trim().allow('', null).optional(),
   hasPhysicalStore: Joi.boolean().optional(),
@@ -77,7 +81,7 @@ export const userSchemas = {
   updateProfile: createSchema(userProfileFields).min(1).messages({
     'object.min': 'At least one field is required for update',
   }),
-  updateBusiness: createSchema(userBusinessFields).min(1).messages({
+  updateBusiness: createSchema(userBusinessFields).and('latitude', 'longitude').min(1).messages({
     'object.min': 'At least one field is required for update',
   }),
 };
