@@ -62,6 +62,7 @@ export interface NuvionRequestOpts {
 
 export async function nuvionRequest<T = any>(opts: NuvionRequestOpts): Promise<T> {
   const started = Date.now();
+  const key = apiKey();
   const url = `${baseUrl()}${opts.path.startsWith('/') ? opts.path : `/${opts.path}`}`;
 
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -72,12 +73,13 @@ export async function nuvionRequest<T = any>(opts: NuvionRequestOpts): Promise<T
         params: opts.params,
         data: opts.data,
         headers: {
-          Authorization: `Bearer ${apiKey()}`,
+          Authorization: `Bearer ${key}`,
           'Content-Type': 'application/json',
         },
       });
       return (res.data?.data ?? res.data) as T;
     } catch (e) {
+      if (e instanceof NuvionError) throw e;
       const err = e as AxiosError<any>;
       const status = err.response?.status ?? 0;
       const body = err.response?.data;
