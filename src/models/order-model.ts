@@ -18,9 +18,17 @@ export interface IOrderItem {
 }
 
 export interface IPaymentDetails {
-  provider: 'payluk';
+  provider: 'nuvion';
   transactionRef: string;
   details?: any;
+}
+
+export interface IDisputeEntry {
+  from: 'buyer' | 'seller';
+  name: string | null;
+  message: string | null;
+  proofUrl: string | null;
+  at: Date;
 }
 
 export interface IOrder extends Document {
@@ -45,8 +53,15 @@ export interface IOrder extends Document {
   paymentStatus: 'pending' | 'paid' | 'failed';
   paymentMethod: 'card' | 'transfer' | 'wallet';
   payment?: IPaymentDetails;
-  paylukPaymentToken?: string; // Stored at checkout; used for confirmation lookup
-  paylukEscrowId?: string | null; // Buyer releases this escrow when they confirm receipt
+  nuvionCollectionAccountId?: string;
+  nuvionCollectionBan?: string;
+  nuvionAccountNumber?: string;
+  nuvionBankName?: string;
+  nuvionAccountName?: string;
+  nuvionInflowTransferId?: string;
+  nuvionReleaseTransferId?: string;
+  nuvionRefundTransferId?: string;
+  disputeEntries?: IDisputeEntry[];
   paidAt?: Date;
   trackingNumber?: string;
   /** How it reaches the buyer: Fez or Chowdeck rider, buyer collects, or the shop delivers itself. */
@@ -170,8 +185,23 @@ const OrderSchema: Schema = new Schema(
       details: Schema.Types.Mixed,
     },
 
-    paylukPaymentToken: { type: String, index: true },
-    paylukEscrowId: { type: String, default: null },
+    nuvionCollectionAccountId: { type: String, index: true },
+    nuvionCollectionBan: { type: String },
+    nuvionAccountNumber: { type: String },
+    nuvionBankName: { type: String },
+    nuvionAccountName: { type: String },
+    nuvionInflowTransferId: { type: String },
+    nuvionReleaseTransferId: { type: String },
+    nuvionRefundTransferId: { type: String },
+    disputeEntries: [
+      {
+        from: { type: String, enum: ['buyer', 'seller'] },
+        name: { type: String, default: null },
+        message: { type: String, default: null },
+        proofUrl: { type: String, default: null },
+        at: { type: Date, default: () => new Date() },
+      },
+    ],
     paidAt: Date,
     trackingNumber: { type: String },
     fulfilment: { type: String, enum: ['fez', 'chowdeck', 'pickup', 'seller_delivery'] },
@@ -229,7 +259,7 @@ OrderSchema.index({ paymentStatus: 1, stockReserved: 1, reservedUntil: 1 });
 // Webhooks find the order by Payluk's escrow id.
 // Couriers look orders up by tracking number (webhooks and tracking).
 OrderSchema.index({ trackingNumber: 1 });
-OrderSchema.index({ paylukEscrowId: 1 });
+OrderSchema.index({ nuvionCollectionAccountId: 1 });
 // The auto-release job finds due Buyer-Protected orders quickly.
 OrderSchema.index({ paymentStatus: 1, autoReleaseAt: 1 });
 

@@ -1,29 +1,23 @@
 import mongoose, { Schema, Document } from 'mongoose';
 
-/**
- * Background work for Payluk, stored in MongoDB so it survives restarts
- * (every deploy restarts the server). One row per job; `key` is unique so the
- * same job can't be queued twice (e.g. "release:<orderId>").
- */
-export type PaylukJobType = 'webhook' | 'release';
-export type PaylukJobStatus = 'pending' | 'running' | 'done' | 'failed' | 'flagged';
+export type NuvionJobType = 'webhook' | 'release';
+export type NuvionJobStatus = 'pending' | 'running' | 'done' | 'failed' | 'flagged';
 
-export interface IPaylukJob extends Document {
+export interface INuvionJob extends Document {
   key: string;
-  type: PaylukJobType;
-  status: PaylukJobStatus;
+  type: NuvionJobType;
+  status: NuvionJobStatus;
   payload: Record<string, unknown>;
   attempts: number;
   runAt: Date;
   lockedUntil?: Date;
   lastError?: string;
-  /** Give up (and flag) after this. */
   expiresAt: Date;
   createdAt: Date;
   updatedAt: Date;
 }
 
-const PaylukJobSchema = new Schema<IPaylukJob>(
+const NuvionJobSchema = new Schema<INuvionJob>(
   {
     key: { type: String, required: true, unique: true },
     type: { type: String, enum: ['webhook', 'release'], required: true },
@@ -42,6 +36,6 @@ const PaylukJobSchema = new Schema<IPaylukJob>(
   { timestamps: true }
 );
 
-PaylukJobSchema.index({ status: 1, runAt: 1 });
+NuvionJobSchema.index({ status: 1, runAt: 1 });
 
-export const PaylukJob = mongoose.model<IPaylukJob>('PaylukJob', PaylukJobSchema);
+export const NuvionJob = mongoose.model<INuvionJob>('NuvionJob', NuvionJobSchema);

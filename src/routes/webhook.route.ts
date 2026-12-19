@@ -1,20 +1,18 @@
 /**
- * Payluk webhook: POST /api/v1/webhooks/payluk
+ * Nuvion webhook: POST /api/v1/webhooks/nuvion
  *
- * Docs (Webhooks): Payluk signs the RAW JSON body with HMAC-SHA512, keyed with
- * the environment's SECRET KEY, hex, in `x-payluk-signature`. It waits up to
- * 10 seconds, retries up to 3 times, and may send events more than once and
- * out of order.
+ * Docs (Webhooks Overview): Nuvion signs `{timestamp}.{rawBody}` with
+ * HMAC-SHA256 keyed with the webhook secret (`nv_wsk_...`), lowercase hex in
+ * `x-nuvion-event-signature`, using `x-nuvion-event-timestamp` and
+ * `x-nuvion-event-id`.
  *
- * So this route only: checks the signature, records the event once
- * (de-duplicated), queues the work, and answers 200 at once. The work itself
- * runs in the background worker (services/payluk-jobs.service.ts), which
- * treats data.status / data.state as the truth.
+ * This route verifies the signature, records the event once (de-duplicated),
+ * queues a background job, and returns 200 immediately.
  */
 import express from 'express';
 import crypto from 'crypto';
-import { PaylukWebhookEvent } from '@/models/payluk-webhook-event-model';
-import { PaylukJob } from '@/models/payluk-job-model';
+import { NuvionWebhookEvent } from '@/models/nuvion-webhook-event-model';
+import { NuvionJob } from '@/models/nuvion-job-model';
 import { applyChowdeckEvent, verifyChowdeckSignature } from '@/services/chowdeck-webhook.service';
 import { parseChowdeckEvent } from '@/services/courier.service';
 
@@ -22,71 +20,71 @@ const router = express.Router();
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** Constant-time check of x-payluk-signature against the raw body. */
-export function verifyPaylukSignature(
+/** Constant-time check of x-nuvion-event-signature against `{timestamp}.{rawBody}`. */
+export function verifyNuvionSignature(
   rawBody: Buffer | undefined,
+  timestamp: string,
   signature: string,
   secret: string
 ): boolean {
-  if (!rawBody || !secret || !/^[0-9a-f]{128}$/i.test(signature)) return false;
-  const expected = crypto.createHmac('sha512', secret).update(rawBody).digest('hex');
-  return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(signature, 'hex'));
+  if (!rawBody || !timestamp || !secret || !/^[0-9a-f]{64}$/i.test(signature)) return false;
+  const expected = crypto
+    .createHmac('sha256', secret)
+    .update(`${timestamp}.${rawBody.toString('utf8')}`)
+    .digest('hex');
+  return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(signature.toLowerCase(), 'hex'));
 }
 
-/** De-duplication key (docs: Be idempotent). */
-export function webhookKey(event: string, data: Record<string, any>): string | null {
-  if (event.startsWith('escrow.')) return data?.id ? `escrow:${data.id}:${event}` : null;
-  if (event.startsWith('payment.'))
-    return data?.reference ? `payment:${data.reference}:${event}` : null;
-  return null;
-}
+const HANDLED_NUVION_EVENTS = /^(inflows\.completed|outflows\.(completed|failed|cancelled)|funding_sessions\.updated|account_details\.updated)$/;
 
-/** Events URA acts on; anything else is acknowledged and ignored. */
-const HANDLED = /^(escrow\.[a-z]+|payment\.(escrow|delivery|commission)\.success)$/;
-
-router.post('/payluk', async (req, res) => {
-  const secret = process.env.PAYLUK_SECRET_KEY || '';
+router.post('/nuvion', async (req, res) => {
+  const secret = (process.env.NUVION_WEBHOOK_SECRET || '').trim();
   if (!secret) {
-    console.error('[webhook] PAYLUK_SECRET_KEY is not set; cannot verify Payluk webhooks');
+    console.error('[webhook] NUVION_WEBHOOK_SECRET is not set; cannot verify Nuvion webhooks');
     return res.status(500).json({ ok: false });
   }
 
-  const signature = String(req.headers['x-payluk-signature'] || '');
-  if (!verifyPaylukSignature((req as any).rawBody, signature, secret)) {
-    console.warn('[webhook] rejected: missing or invalid x-payluk-signature');
+  const eventId = String(req.headers['x-nuvion-event-id'] || '');
+  const timestamp = String(req.headers['x-nuvion-event-timestamp'] || '');
+  const signature = String(req.headers['x-nuvion-event-signature'] || '');
+
+  if (!verifyNuvionSignature((req as any).rawBody, timestamp, signature, secret)) {
+    console.warn('[webhook] rejected: missing or invalid x-nuvion-event-signature');
     return res.status(401).json({ ok: false, message: 'Invalid signature' });
   }
 
   const event = String(req.body?.event || '');
   const data = (req.body?.data || {}) as Record<string, any>;
-  const key = webhookKey(event, data);
+  const resourceId = data.id ? String(data.id) : undefined;
+  const key = eventId || (resourceId ? `${event}:${resourceId}` : '');
 
-  // Trace line for every event, without secrets.
   console.log(
-    `[webhook] ${event} escrow=${data.id ?? data.escrowDetails?.escrowId ?? '-'} ref=${data.reference ?? '-'} status=${data.status ?? '-'} state=${data.state ?? '-'} env=${data.environment ?? '-'}`
+    `[webhook] nuvion ${event} id=${resourceId ?? '-'} account=${data.account_id ?? '-'} ref=${data.unique_reference ?? '-'} status=${data.status ?? '-'}`
   );
 
-  if (!key || !HANDLED.test(event)) return res.status(200).json({ ok: true, ignored: true });
+  if (!key || !HANDLED_NUVION_EVENTS.test(event)) {
+    return res.status(200).json({ ok: true, ignored: true });
+  }
 
   try {
-    await PaylukWebhookEvent.create({
+    await NuvionWebhookEvent.create({
       key,
       event,
-      escrowId: data.id ?? data.escrowDetails?.escrowId,
-      reference: data.reference,
-      status: data.status,
-      state: data.state,
-      environment: data.environment,
+      eventId: eventId || undefined,
+      resourceId,
+      accountId: data.account_id ? String(data.account_id) : undefined,
+      reference: data.unique_reference ? String(data.unique_reference) : undefined,
+      status: data.status ? String(data.status) : undefined,
     });
   } catch (e: any) {
     if (e?.code === 11000) return res.status(200).json({ ok: true, duplicate: true });
-    console.error('[webhook] could not record event:', e?.message);
-    return res.status(500).json({ ok: false }); // Payluk will retry
+    console.error('[webhook] could not record Nuvion event:', e?.message);
+    return res.status(500).json({ ok: false });
   }
 
   try {
     const now = new Date();
-    await PaylukJob.create({
+    await NuvionJob.create({
       key: `webhook:${key}`,
       type: 'webhook',
       status: 'pending',
@@ -95,7 +93,7 @@ router.post('/payluk', async (req, res) => {
       expiresAt: new Date(now.getTime() + DAY_MS),
     });
   } catch (e: any) {
-    if (e?.code !== 11000) console.error('[webhook] could not queue event:', e?.message);
+    if (e?.code !== 11000) console.error('[webhook] could not queue Nuvion event:', e?.message);
   }
 
   return res.status(200).json({ ok: true });
@@ -103,11 +101,6 @@ router.post('/payluk', async (req, res) => {
 
 /**
  * Chowdeck Relay delivery events: POST /api/v1/webhooks/chowdeck
- * Signed with HMAC-SHA256 of the RAW body (hex) in `x-chowdeck-signature`,
- * keyed with CHOWDECK_WEBHOOK_SECRET. Applied once per status; answers 200
- * fast, including for events we don't act on.
- * TODO(chowdeck-q5): Relay delivery webhooks are not documented yet (only
- * food-order events are). If Relay sends none, poll getChowdeckDelivery.
  */
 router.post('/chowdeck', async (req, res) => {
   const secret = process.env.CHOWDECK_WEBHOOK_SECRET || '';
@@ -128,7 +121,6 @@ router.post('/chowdeck', async (req, res) => {
       `[webhook] chowdeck ref=${event.reference ?? '-'} status=${event.status ?? '-'} → ${result}`
     );
   } catch (e: any) {
-    // Still 200: a retry would hit the same problem; the error is logged.
     console.error('[webhook] chowdeck event failed:', e?.message);
   }
   return res.status(200).json({ ok: true });

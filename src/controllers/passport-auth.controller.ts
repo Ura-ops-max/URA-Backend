@@ -23,7 +23,7 @@ import { blacklistToken } from '@/services/token-blacklist.service';
 import { config } from '@/config/env.config';
 import { HTTP_STATUS } from '@/constants';
 import { trackEvent } from '@/services/track-event.service';
-import { createPaylukCustomer } from '@/services/payluk.service';
+import { getOrCreateUserNuvionAccount } from '@/services/nuvion.service';
 
 /**
  * Register new user (Local)
@@ -72,25 +72,21 @@ export const register = asyncHandler(async (req: Request, res: Response): Promis
       );
       user = created;
 
-      // Create the Payluk customer, but treat it as best-effort: a Payluk
-      // failure (e.g. "customer already exists under this merchant", or Payluk
-      // being down) must NOT abort the registration. The user is still created
-      // and can link/set up their Payluk profile later via onboarding.
-      if (phone) {
-        try {
-          const paylukResult = await createPaylukCustomer({ firstName, lastName, email, phone });
-          await User.updateOne(
-            { _id: user._id },
-            { paylukCustomerId: paylukResult.customerId },
-            { session }
-          );
-          user.paylukCustomerId = paylukResult.customerId;
-        } catch (e) {
-          console.error(
-            '[register] Payluk customer creation failed (continuing without it):',
-            (e as Error).message
-          );
-        }
+      // Create the Nuvion account (best-effort)
+      try {
+        const acc = await getOrCreateUserNuvionAccount(String(user._id));
+        await User.updateOne(
+          { _id: user._id },
+          { nuvionAccountId: acc.id, nuvionBan: acc.nuvion_ban },
+          { session }
+        );
+        user.nuvionAccountId = acc.id;
+        user.nuvionBan = acc.nuvion_ban;
+      } catch (e) {
+        console.error(
+          '[register] Nuvion account creation failed (continuing without it):',
+          (e as Error).message
+        );
       }
     });
   } finally {

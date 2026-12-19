@@ -1,24 +1,17 @@
-/**
- * The signed-in user's Payluk wallet, through URA's backend. Always the user's
- * OWN Payluk customer id. Short caches save Payluk's 10-requests-a-minute
- * budget (shared by every user) for payments.
- */
 import Order from '@/models/order-model';
 import { Business } from '@/models/business-model';
+import { User } from '@/models/user-model';
 import {
-  createWithdrawalIntent,
-  executePaymentIntent,
-  getBankList,
-  getPaymentHistory,
-  getWallet,
-  verifyBankAccount,
-} from '@/services/payluk.service';
+  createBankTransfer,
+  createBankTransferPaymentDetail,
+  createCounterparty,
+  fromMinorUnits,
+  getBankCodes,
+  getNuvionAccount,
+  listTransfers,
+  toMinorUnits,
+} from '@/services/nuvion.service';
 
-/**
- * Payluk sometimes reports the currency as "NG" (a country code). Browsers
- * throw on that when formatting money, which crashed the wallet page.
- * Always send a valid 3-letter currency code.
- */
 export const normalizeCurrency = (c: unknown): string => {
   const v = String(c ?? '')
     .trim()
@@ -42,21 +35,24 @@ async function cached<T>(key: string, ttl: number, load: () => Promise<T>): Prom
   return value;
 }
 
-/** Forget a customer's cached wallet data (after they pay or withdraw). */
-export function invalidateWalletCache(customerId: string): void {
-  for (const key of cache.keys()) if (key.includes(`:${customerId}:`)) cache.delete(key);
+export function invalidateWalletCache(accountId: string): void {
+  for (const key of cache.keys()) if (key.includes(`:${accountId}:`)) cache.delete(key);
 }
 
 // ─── Reads ───────────────────────────────────────────────────────────────────
 
-export const walletBalance = async (customerId: string) => {
-  const w = await cached(`wallet:${customerId}:`, WALLET_TTL, () => getWallet(customerId));
-  return { ...w, currency: normalizeCurrency(w.currency) };
+export const walletBalance = async (accountId: string) => {
+  const acc = await cached(`wallet:${accountId}:`, WALLET_TTL, () => getNuvionAccount(accountId));
+  return {
+    mainBalance: fromMinorUnits(acc.balance?.available ?? 0),
+    ledgerBalance: fromMinorUnits(acc.balance?.current ?? 0),
+    currency: normalizeCurrency(acc.currency),
+    nuvionBan: acc.nuvion_ban,
+  };
 };
 
-// ─── Activity: money rows with names (Part 1) ────────────────────────────────
+// ─── Activity ────────────────────────────────────────────────────────────────
 
-/** "Amaka O." from a first and last name. Never the full surname in lists. */
 export const shortName = (first?: string | null, last?: string | null): string => {
   const f = String(first ?? '').trim();
   const l = String(last ?? '').trim();
@@ -70,132 +66,84 @@ export interface ActivityRow {
   id: string;
   type: ActivityType;
   direction: 'credit' | 'debit';
-  /** "From Amaka O. · ORD-..." / "To <shop> · ORD-..." / "Payment". */
   details: string;
   amount: number;
   fee: number;
   currency: string;
   status: ActivityStatus;
   date: string | null;
-  /** The URA order to open, when this row belongs to one of the user's orders. */
   orderId: string | null;
 }
 
-// Our checkout references start with the order id (orderId, orderId-2,
-// orderId-wallet-1), so a row can be matched to its order from them.
-const orderIdFromReference = (ref: unknown): string | null => {
-  const m = /^([0-9a-f]{24})(?:-|$)/i.exec(String(ref ?? ''));
-  return m ? m[1] : null;
+const baseStatus = (s: unknown): ActivityStatus => {
+  const v = String(s).toLowerCase();
+  if (v === 'failed') return 'Failed';
+  if (v === 'pending' || v === 'new') return 'Pending';
+  return 'Success';
 };
 
-const baseStatus = (s: unknown): ActivityStatus =>
-  String(s).toLowerCase() === 'failed' || String(s).toLowerCase() === 'reversed'
-    ? 'Failed'
-    : String(s).toLowerCase() === 'pending'
-      ? 'Pending'
-      : 'Success';
-
-/**
- * The signed-in user's own money rows, with names from URA's orders. Only
- * orders the user bought, or sold through a shop they own, are used, so one
- * user can never see another user's names. No references, emails, phones or
- * Payluk ids are returned.
- */
-export async function walletActivity(userId: string, customerId: string, page = 1, limit = 20) {
-  const d: any = await cached(`history:${customerId}:${page}:${limit}:`, LIST_TTL, () =>
-    getPaymentHistory({ customerId, page, limit })
+export async function walletActivity(userId: string, accountId: string, page = 1, limit = 20) {
+  const { transfers } = await cached(`history:${accountId}:${page}:${limit}:`, LIST_TTL, () =>
+    listTransfers({ accountId, limit })
   );
-  const rows: any[] = Array.isArray(d?.data) ? d.data : Array.isArray(d) ? d : [];
 
-  const tokens = rows.map(r => r?.escrowDetails?.paymentToken).filter(Boolean);
-  const refs = rows.map(r => r?.reference).filter(Boolean);
-  const refOrderIds = refs.map(orderIdFromReference).filter((x): x is string => Boolean(x));
+  const orderIds = transfers
+    .map(t => t.meta?.orderId)
+    .filter((id): id is string => typeof id === 'string' && /^[0-9a-f]{24}$/i.test(id));
 
   const myShops = (await Business.find({ owner: userId }).select('_id').lean()).map(b => b._id);
-  const orders = rows.length
+  const orders = orderIds.length
     ? await Order.find({
-        $and: [
-          { $or: [{ user: userId }, { business: { $in: myShops } }] },
-          {
-            $or: [
-              { paylukPaymentToken: { $in: tokens } },
-              { 'payment.transactionRef': { $in: [...refs, ...tokens] } },
-              { _id: { $in: refOrderIds } },
-            ],
-          },
-        ],
+        _id: { $in: orderIds },
+        $or: [{ user: userId }, { business: { $in: myShops } }],
       })
-        .select(
-          '_id user business orderNumber paylukPaymentToken payment.transactionRef paymentType paymentStatus payoutReleasedAt status'
-        )
+        .select('_id user business orderNumber paymentType payoutReleasedAt status')
         .populate('user', 'firstName lastName')
         .populate('business', 'businessName')
         .lean()
     : [];
 
-  const byToken = new Map<string, any>();
-  const byRef = new Map<string, any>();
-  const byId = new Map<string, any>();
-  for (const o of orders as any[]) {
-    if (o.paylukPaymentToken) byToken.set(o.paylukPaymentToken, o);
-    if (o.payment?.transactionRef) byRef.set(o.payment.transactionRef, o);
-    byId.set(String(o._id), o);
-  }
+  const orderMap = new Map<string, any>();
+  for (const o of orders) orderMap.set(String(o._id), o);
 
-  const data: ActivityRow[] = rows.map(t => {
-    const order =
-      byToken.get(t?.escrowDetails?.paymentToken) ??
-      byRef.get(t?.reference) ??
-      byId.get(orderIdFromReference(t?.reference) ?? '');
-    const credit = t.creditType === 'credit';
-    const isBuyer = order && String(order.user?._id ?? order.user) === userId;
+  const data: ActivityRow[] = transfers.map(t => {
+    const order = t.meta?.orderId ? orderMap.get(String(t.meta.orderId)) : null;
+    const isCredit = t.type === 'inflow';
+    let type: ActivityType = isCredit ? 'Payment received' : 'Payment sent';
+    let details = t.narration || (isCredit ? 'Payment received' : 'Transfer');
 
-    let type: ActivityType;
-    if (t.transactionType === 'withdrawal') type = 'Withdrawal';
-    else if (credit && isBuyer)
-      type = 'Refund'; // money back to the buyer
-    else type = credit ? 'Payment received' : 'Payment sent';
-
-    let details = type === 'Withdrawal' ? 'To your bank' : 'Payment';
-    if (order) {
-      details = isBuyer
-        ? `To ${order.business?.businessName ?? 'the shop'} · ${order.orderNumber}`
-        : `From ${shortName(order.user?.firstName, order.user?.lastName)} · ${order.orderNumber}`;
-    }
-
-    let status = baseStatus(t.status);
-    // Buyer-Protected money: held until confirmed, then released.
-    if (
-      status === 'Success' &&
-      order &&
-      order.paymentType !== 'normal' &&
-      type !== 'Refund' &&
-      order.paymentStatus === 'paid'
-    ) {
-      status = order.payoutReleasedAt ? 'Released' : 'Held';
+    if (t.payment_type === 'bank-transfer' && !isCredit) {
+      type = 'Withdrawal';
+      details = t.narration || 'Bank withdrawal';
+    } else if (String(t.unique_reference || '').startsWith('refund-')) {
+      type = 'Refund';
+      details = order ? `Refund · ${order.orderNumber}` : 'Order refund';
+    } else if (order) {
+      const buyerSide = String(order.user?._id ?? order.user) === userId;
+      if (buyerSide) {
+        details = `To ${order.business?.businessName ?? 'Shop'} · ${order.orderNumber}`;
+      } else {
+        details = `From ${shortName(order.user?.firstName, order.user?.lastName)} · ${order.orderNumber}`;
+      }
     }
 
     return {
-      id: String(t.id ?? ''),
+      id: t.id,
       type,
-      direction: credit ? 'credit' : 'debit',
+      direction: isCredit ? 'credit' : 'debit',
       details,
-      amount: Number(t.amount) || 0,
-      fee: Number(t.fee) || 0,
+      amount: fromMinorUnits(t.amount),
+      fee: fromMinorUnits(t.applicable_fee),
       currency: normalizeCurrency(t.currency),
-      status,
-      date: t.createdAt ?? null,
+      status: baseStatus(t.status),
+      date: t.created ? new Date(t.created).toISOString() : null,
       orderId: order ? String(order._id) : null,
     };
   });
 
-  return { pagination: d?.pagination ?? null, data };
+  return { pagination: null, data };
 }
 
-/**
- * Orders whose money is held in Buyer-Protected right now: the user's sales
- * waiting for the buyer, and their own purchases waiting for them to confirm.
- */
 export async function heldOrders(userId: string) {
   const myShops = (await Business.find({ owner: userId }).select('_id').lean()).map(b => b._id);
   const orders = await Order.find({
@@ -230,25 +178,56 @@ export async function heldOrders(userId: string) {
 }
 
 export async function banks() {
-  const d: any = await cached('banks:all:', BANKS_TTL, () => getBankList());
-  const rows: any[] = Array.isArray(d) ? d : Array.isArray(d?.data) ? d.data : [];
-  return rows.map(b => ({ name: b.name, code: b.code }));
+  const rows = await cached('banks:ng:', BANKS_TTL, () => getBankCodes('NG'));
+  return rows
+    .filter(b => b.bank_code && b.bank_name)
+    .map(b => ({ name: b.bank_name, code: String(b.bank_code) }));
 }
 
-export async function verifyAccount(customerId: string, accountNumber: string, bankCode: string) {
-  const d: any = await verifyBankAccount({ customerId, accountNumber, bankCode });
+export async function verifyAccount(
+  _accountId: string,
+  accountNumber: string,
+  bankCode: string
+) {
+  if (!/^\d{10}$/.test(accountNumber.trim())) {
+    const e: any = new Error('Enter a valid 10-digit Nigerian account number');
+    e.status = 400;
+    throw e;
+  }
+  const allBanks = await banks();
+  const bank = allBanks.find(b => b.code === bankCode);
+  if (!bank) {
+    const e: any = new Error('Selected bank was not found');
+    e.status = 400;
+    throw e;
+  }
   return {
-    accountName: d?.accountName ?? null,
-    accountNumber: d?.accountNumber ?? accountNumber,
+    accountName: null,
+    accountNumber: accountNumber.trim(),
     bankCode,
+    bankName: bank.name,
   };
 }
 
-// ─── Withdrawals (two steps: create intent, then execute, with OTP if asked) ──
+// ─── Withdrawals (NIP Bank Transfer via Nuvion) ───────────────────────────────
+
+interface PendingWithdrawal {
+  userId: string;
+  accountId: string;
+  amount: number;
+  accountName: string;
+  accountNumber: string;
+  bankName: string;
+  bankCode: string;
+  narration?: string;
+  createdAt: number;
+}
+
+const pendingWithdrawals = new Map<string, PendingWithdrawal>();
 
 export async function startWithdrawal(
   userId: string,
-  customerId: string,
+  accountId: string,
   input: {
     amount: number;
     accountName: string;
@@ -258,25 +237,84 @@ export async function startWithdrawal(
     narration?: string;
   }
 ) {
+  const acc = await getNuvionAccount(accountId);
+  const available = fromMinorUnits(acc.balance?.available ?? 0);
+  if (input.amount <= 0) {
+    const e: any = new Error('Withdrawal amount must be greater than zero');
+    e.status = 400;
+    throw e;
+  }
+  if (available + 0.01 < input.amount) {
+    const e: any = new Error('Insufficient wallet balance');
+    e.status = 400;
+    throw e;
+  }
+
   const reference = `wd-${userId}-${Date.now()}`;
-  const d: any = await createWithdrawalIntent({ customerId, reference, ...input });
+  pendingWithdrawals.set(reference, {
+    userId,
+    accountId,
+    amount: input.amount,
+    accountName: input.accountName,
+    accountNumber: input.accountNumber,
+    bankName: input.bankName,
+    bankCode: input.bankCode,
+    ...(input.narration !== undefined ? { narration: input.narration } : {}),
+    createdAt: Date.now(),
+  });
+
   return {
-    reference: d?.reference ?? reference,
-    amount: Number(d?.amount) || input.amount,
-    fee: Number(d?.fee) || 0,
-    status: d?.status ?? 'pending',
+    reference,
+    amount: input.amount,
+    fee: 0,
+    status: 'pending',
   };
 }
 
-export async function confirmWithdrawal(customerId: string, reference: string, otp?: string) {
-  // Always sent with the user's OWN customer-id, so Payluk only executes an
-  // intent that belongs to this customer.
-  const d: any = await executePaymentIntent({ customerId, reference, otp });
-  invalidateWalletCache(customerId);
+export async function confirmWithdrawal(accountId: string, reference: string, _otp?: string) {
+  const pending = pendingWithdrawals.get(reference);
+  if (!pending || pending.accountId !== accountId) {
+    const e: any = new Error('Withdrawal session expired or not found. Please start again.');
+    e.status = 404;
+    throw e;
+  }
+  pendingWithdrawals.delete(reference);
+
+  const user = await User.findById(pending.userId).select('email firstName lastName').lean();
+  const cp = await createCounterparty({
+    type: 'individual',
+    nickname: `${pending.accountName}-${pending.accountNumber}`.slice(0, 80),
+    legalName: pending.accountName,
+    ...(user?.email ? { email: user.email } : {}),
+    relationship: 'self',
+  });
+
+  const pd = await createBankTransferPaymentDetail({
+    counterpartyId: cp.id,
+    currency: 'NGN',
+    country: 'NG',
+    scheme: 'nip',
+    accountHolderName: pending.accountName,
+    accountNumber: pending.accountNumber,
+    bankCode: pending.bankCode,
+  });
+
+  const tx = await createBankTransfer({
+    sourceAccountId: accountId,
+    counterpartyId: cp.id,
+    paymentDetailId: pd.id,
+    amountMinor: toMinorUnits(pending.amount),
+    currency: 'NGN',
+    narration: pending.narration || `URA withdrawal to ${pending.bankName}`,
+    uniqueReference: reference,
+  });
+
+  invalidateWalletCache(accountId);
   return {
     reference,
-    status: d?.status ?? 'pending',
-    amount: Number(d?.amount) || 0,
-    fee: Number(d?.fee) || 0,
+    transferId: tx.id,
+    status: tx.status,
+    amount: fromMinorUnits(tx.amount),
+    fee: fromMinorUnits(tx.applicable_fee),
   };
 }

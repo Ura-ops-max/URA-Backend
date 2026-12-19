@@ -116,12 +116,12 @@ export const createProduct = asyncHandler(async (req: Request, res: Response): P
 
   // Same rule as before: the seller needs a payment profile to list products.
   // Checked first, so no product is created and then deleted.
-  const user = await User.findById(userId).select('paylukCustomerId');
-  if (!user?.paylukCustomerId) {
+  const user = await User.findById(userId).select('nuvionAccountId');
+  if (!user?.nuvionAccountId) {
     res.status(403).json({
       success: false,
-      code: 'PAYLUK_SETUP_REQUIRED',
-      message: 'Payment profile required to list products. Please complete your Payluk setup.',
+      code: 'NUVION_SETUP_REQUIRED',
+      message: 'Payment profile required to list products. Please complete your Nuvion setup.',
     });
     return;
   }

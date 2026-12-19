@@ -4,7 +4,7 @@ import Cart from '@/models/cart-model';
 import { User } from '@/models/user-model';
 import { Business } from '@/models/business-model';
 import { trackEvent } from '@/services/track-event.service';
-import { createPaylukCustomer } from '@/services/payluk.service';
+import { getOrCreateUserNuvionAccount } from '@/services/nuvion.service';
 import {
   createDeliveryOrder,
   isFezConfigured,
@@ -83,13 +83,13 @@ export async function checkoutFromCart(
   let deliveryFee = 0;
   let deliveryProvider: CourierProvider | undefined;
   const deliveryMethod = delivery?.deliveryMethod === 'delivery' ? 'delivery' : 'pickup';
-  // normal: released to the seller as soon as it's paid; seller pays Payluk's fee.
-  // protected: held until the buyer confirms; fee per the product's setting.
+  // normal: released to the seller as soon as it's paid.
+  // protected: held until the buyer confirms.
   const paymentType: PaymentType = delivery?.paymentType === 'normal' ? 'normal' : 'protected';
   const buyer = await User.findById(userId);
-  if (!buyer?.paylukCustomerId) {
+  if (!buyer?.nuvionAccountId) {
     const err: any = new Error('Payment profile required');
-    err.code = 'PAYLUK_PROFILE_REQUIRED';
+    err.code = 'NUVION_PROFILE_REQUIRED';
     err.status = 422;
     throw err;
   }
@@ -207,7 +207,7 @@ export async function checkoutFromCart(
   const platformFee = Math.round((totalAmount * platformFeePct) / 100);
   const grandTotal = totalAmount + deliveryFee + platformFee; // excl. Payluk's own fee
 
-  // The seller needs a Payluk customer id to receive the money. If they never
+  // The seller needs a Nuvion account to receive the money. If they never
   // onboarded, create one now so they don't block the buyer.
   const sellerBusiness = await Business.findById(firstProduct.business).lean();
   const seller = sellerBusiness ? await User.findById((sellerBusiness as any).owner) : null;
@@ -217,18 +217,16 @@ export async function checkoutFromCart(
     err.status = 422;
     throw err;
   }
-  if (!seller.paylukCustomerId) {
+  if (!seller.nuvionAccountId) {
     try {
-      const created = await createPaylukCustomer({
-        firstName: seller.firstName || (sellerBusiness as any)?.businessName || 'Seller',
-        lastName: seller.lastName || 'Merchant',
-        email: seller.email,
-        phone: (seller as any).phone,
-      });
-      await User.updateOne({ _id: seller._id }, { $set: { paylukCustomerId: created.customerId } });
-      console.log(`✅ [checkout] created Payluk customer for seller ${seller._id}`);
+      const acc = await getOrCreateUserNuvionAccount(String(seller._id));
+      await User.updateOne(
+        { _id: seller._id },
+        { $set: { nuvionAccountId: acc.id, nuvionBan: acc.nuvion_ban } }
+      );
+      console.log(`✅ [checkout] created Nuvion account for seller ${seller._id}`);
     } catch (e) {
-      console.error('[checkout] seller Payluk customer creation failed:', (e as Error).message);
+      console.error('[checkout] seller Nuvion account creation failed:', (e as Error).message);
       const err: any = new Error('This product is not available for purchase yet.');
       err.code = 'PRODUCT_NOT_AVAILABLE';
       err.status = 422;
