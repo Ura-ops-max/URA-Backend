@@ -250,7 +250,8 @@ export const getUserProfile = asyncHandler(async (req: Request, res: Response): 
     const obj = user.toObject();
     delete (obj as any).email;
     delete (obj as any).phone;
-    delete (obj as any).paylukCustomerId;
+    delete (obj as any).nuvionAccountId;
+    delete (obj as any).nuvionBan;
     delete (obj as any).twoFactorEnabled;
     delete (obj as any).loanEligibility;
     safeUser = obj;

@@ -1,11 +1,10 @@
 import { Request, Response } from 'express';
-import mongoose from 'mongoose';
 import { User } from '@/models/user-model';
-import { createPaylukCustomer } from '@/services/payluk.service';
+import { getOrCreateUserNuvionAccount } from '@/services/nuvion.service';
 import { getAuthUserId } from '@/utils/request.utils';
 import * as orderService from '@/services/order.service';
 
-// ─── Onboarding: create Payluk customer ──────────────────────────────────────
+// ─── Onboarding: create Nuvion account ───────────────────────────────────────
 
 export const setupPaylukCustomer = async (req: Request, res: Response) => {
   try {
@@ -15,11 +14,12 @@ export const setupPaylukCustomer = async (req: Request, res: Response) => {
     const dbUser = await User.findById(userId);
     if (!dbUser) return res.status(404).json({ message: 'User not found' });
 
-    if (dbUser.paylukCustomerId) {
+    if (dbUser.nuvionAccountId) {
       return res.status(200).json({
         success: true,
         message: 'Payment profile already set up',
-        paylukCustomerId: dbUser.paylukCustomerId,
+        nuvionAccountId: dbUser.nuvionAccountId,
+        nuvionBan: dbUser.nuvionBan,
       });
     }
 
@@ -35,33 +35,24 @@ export const setupPaylukCustomer = async (req: Request, res: Response) => {
     if (!dbUser.email)
       return res.status(400).json({ success: false, message: 'Email address is required' });
 
-    const session = await mongoose.startSession();
-    let customerId!: string;
-    try {
-      await session.withTransaction(async () => {
-        const result = await createPaylukCustomer({
-          firstName: resolvedFirstName,
-          lastName: resolvedLastName,
-          email: dbUser.email,
-          phone,
-        });
-        customerId = result.customerId;
-        const updates: Record<string, string> = { phone, paylukCustomerId: customerId };
-        if (bodyFirstName?.trim()) updates.firstName = resolvedFirstName;
-        if (bodyLastName?.trim()) updates.lastName = resolvedLastName;
-        await User.updateOne({ _id: dbUser._id }, updates, { session });
-      });
-    } finally {
-      await session.endSession();
-    }
+    const acc = await getOrCreateUserNuvionAccount(String(dbUser._id));
+    const updates: Record<string, string> = {
+      phone,
+      nuvionAccountId: acc.id,
+      nuvionBan: acc.nuvion_ban,
+    };
+    if (bodyFirstName?.trim()) updates.firstName = resolvedFirstName;
+    if (bodyLastName?.trim()) updates.lastName = resolvedLastName;
+    await User.updateOne({ _id: dbUser._id }, updates);
 
     return res.status(201).json({
       success: true,
       message: 'Payment profile created successfully',
-      paylukCustomerId: customerId,
+      nuvionAccountId: acc.id,
+      nuvionBan: acc.nuvion_ban,
     });
   } catch (error: any) {
-    console.error('[setupPaylukCustomer]:', error?.response?.data || error?.message);
+    console.error('[setupNuvionAccount]:', error?.response?.data || error?.message);
     return res
       .status(500)
       .json({ success: false, message: error?.message || 'Failed to set up payment profile' });

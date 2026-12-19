@@ -1,13 +1,13 @@
 import { Request, Response } from 'express';
 import { getAuthUserId } from '@/utils/request.utils';
-import { PaylukError } from '@/services/payluk.service';
+import { NuvionError } from '@/services/nuvion.service';
 import * as payments from '@/services/payment.service';
 import * as wallet from '@/services/wallet.service';
 import { User } from '@/models/user-model';
 
-/** Turn service and Payluk errors into plain answers for the app. */
+/** Turn service and Nuvion errors into plain answers for the app. */
 export function sendError(res: Response, e: unknown, fallback: string): Response {
-  if (e instanceof PaylukError) {
+  if (e instanceof NuvionError) {
     if (e.code === 'BUSY' || e.code === 'RATE_LIMITED') {
       return res.status(503).json({
         success: false,
@@ -16,12 +16,11 @@ export function sendError(res: Response, e: unknown, fallback: string): Response
       });
     }
     if (e.code === 'BAD_REQUEST') {
-      return res.status(400).json({ success: false, code: 'PAYLUK_REJECTED', message: e.message });
+      return res.status(400).json({ success: false, code: 'NUVION_REJECTED', message: e.message });
     }
-    // 401/403/5xx/network: don't pass Payluk's internals to the browser.
     return res.status(502).json({
       success: false,
-      code: 'PAYLUK_ERROR',
+      code: 'NUVION_ERROR',
       message: 'Payment service problem. Please try again shortly.',
     });
   }
@@ -171,19 +170,19 @@ export const requestRefund = async (req: Request, res: Response) => {
 
 // ─── Wallet ──────────────────────────────────────────────────────────────────
 
-/** The user's own Payluk customer id, or a clear answer when they have none. */
+/** The user's own Nuvion account id, or a clear answer when they have none. */
 async function customerIdOf(
   req: Request,
   res: Response
 ): Promise<{ userId: string; customerId: string } | null> {
   const userId = userIdOf(req, res);
   if (!userId) return null;
-  const u = await User.findById(userId).select('paylukCustomerId').lean();
-  const customerId = (u as any)?.paylukCustomerId as string | undefined;
+  const u = await User.findById(userId).select('nuvionAccountId').lean();
+  const customerId = (u as any)?.nuvionAccountId as string | undefined;
   if (!customerId) {
     res.status(409).json({
       success: false,
-      code: 'PAYLUK_PROFILE_REQUIRED',
+      code: 'NUVION_PROFILE_REQUIRED',
       message: 'Set up your payment profile first.',
     });
     return null;
@@ -200,8 +199,8 @@ export const getWallet = async (req: Request, res: Response) => {
   const userId = userIdOf(req, res);
   if (!userId) return;
   try {
-    const u = await User.findById(userId).select('paylukCustomerId').lean();
-    const customerId = (u as any)?.paylukCustomerId as string | undefined;
+    const u = await User.findById(userId).select('nuvionAccountId').lean();
+    const customerId = (u as any)?.nuvionAccountId as string | undefined;
     // No payment profile yet: an empty wallet, not an error.
     if (!customerId)
       return res.status(200).json({

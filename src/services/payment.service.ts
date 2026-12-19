@@ -1,35 +1,33 @@
-/**
- * What the app does with an order's payment. Every function checks that the
- * signed-in user may act on that order, uses THEIR own Payluk customer id, and
- * returns only what the screen needs. The browser never calls Payluk's API;
- * only the Checkout SDK widget talks to Payluk directly.
- */
 import mongoose from 'mongoose';
 import Order, { IOrder, OrderStatus } from '@/models/order-model';
 import { User } from '@/models/user-model';
 import { Business } from '@/models/business-model';
 import { Product } from '@/models/product-model';
 import {
-  Escrow,
-  PaylukError,
-  amountToPay,
-  buyerFeeShare,
-  claimEscrow,
-  confirmEscrow,
-  createEscrow,
-  getDispute,
-  isFunded,
-  payEscrowFromWallet,
-  setAdditionalFee,
-  resolveDisputeAsRefund,
-  submitDispute,
-  verifyEscrow,
-} from '@/services/payluk.service';
-import { applyEscrowState, flagOrder } from '@/services/payment-sync.service';
+  NuvionError,
+  createBookTransfer,
+  createNuvionAccount,
+  fromMinorUnits,
+  getNuvionAccount,
+  getOrCreateAccountDetails,
+  getPlatformEscrowAccount,
+  listAccountDetails,
+  listNuvionAccounts,
+  listTransfers,
+  toMinorUnits,
+} from '@/services/nuvion.service';
+import {
+  applyInflowToOrder,
+  enqueueRelease,
+  ensureUserNuvionAccount,
+  refundOrderToBuyer,
+  releaseOrderToSeller,
+  sellerNuvionAccount,
+} from '@/services/payment-sync.service';
 import { orderActions } from '@/services/order-view.service';
-import { notifyOrderEvent } from '@/services/order-events.service';
+import { markOrderPaid, notifyOrderEvent } from '@/services/order-events.service';
+import { scheduleRelease } from '@/services/release-schedule.service';
 import { holdExpiry, holdItems, releaseUnpaidHolds } from '@/services/stock-hold.service';
-import { toPaylukDeliveryWindow } from '@/utils/delivery-window.utils';
 import { invalidateWalletCache } from '@/services/wallet.service';
 
 const fail = (status: number, message: string, code?: string) => {
@@ -54,21 +52,9 @@ async function isSeller(order: IOrder, userId: string): Promise<boolean> {
   return Boolean(await Business.exists({ _id: order.business, owner: userId }));
 }
 
-async function paylukIdOf(userId: unknown): Promise<string | null> {
-  const u = await User.findById(userId).select('paylukCustomerId').lean();
-  return (u as any)?.paylukCustomerId ?? null;
-}
-
-async function sellerPaylukId(order: IOrder): Promise<string | null> {
-  const biz = await Business.findById(order.business).select('owner').lean();
-  return biz ? paylukIdOf((biz as any).owner) : null;
-}
-
 const itemsTotalOf = (order: IOrder) =>
   order.itemsTotal ?? order.items.reduce((s, i) => s + i.price * i.quantity, 0);
 const deliveryFeeOf = (order: IOrder) => order.deliveryFeeCharged ?? order.deliveryFee ?? 0;
-const additionalFeeOf = (order: IOrder) =>
-  Math.round(deliveryFeeOf(order) + (order.platformFee ?? 0));
 
 export interface PaymentBreakdown {
   items: number;
@@ -77,31 +63,60 @@ export interface PaymentBreakdown {
   total: number;
 }
 
-const breakdownFor = (order: IOrder, escrow: Escrow): PaymentBreakdown => ({
+const breakdownFor = (order: IOrder): PaymentBreakdown => ({
   items: itemsTotalOf(order),
   delivery: deliveryFeeOf(order),
-  // URA's platform charge + the buyer's share of Payluk's fee.
-  serviceFee: round2((order.platformFee ?? 0) + buyerFeeShare(escrow)),
-  total: amountToPay(escrow),
+  serviceFee: round2(order.platformFee ?? 0),
+  total: order.totalAmount,
 });
 
-// ─── POST /orders/:id/pay ────────────────────────────────────────────────────
+export interface BankTransferDetails {
+  accountNumber: string | null;
+  bankName: string | null;
+  accountName: string | null;
+  status: 'active' | 'pending';
+}
 
 export interface StartPaymentResult {
-  paymentToken: string;
   reference: string;
   amountToPay: number;
   breakdown: PaymentBreakdown;
-  /** The buyer's own Payluk customer id, for the SDK's customerId. */
   customerId: string;
   paymentType: 'normal' | 'protected';
+  bankTransfer: BankTransferDetails;
 }
 
-/**
- * Create (or reuse) the order's escrow and return what the SDK needs.
- * The escrow holds the goods only; delivery + URA's charge are its
- * additionalFee, paid to URA's merchant wallet (never to the seller).
- */
+async function getOrCreateOrderCollectionAccount(
+  order: IOrder
+): Promise<{ accountId: string; nuvionBan: string }> {
+  if (order.nuvionCollectionAccountId && order.nuvionCollectionBan) {
+    return {
+      accountId: order.nuvionCollectionAccountId,
+      nuvionBan: order.nuvionCollectionBan,
+    };
+  }
+
+  const displayName = `ura-order-${String(order._id)}`;
+  let acc;
+  try {
+    acc = await createNuvionAccount({ displayName, currency: 'NGN', type: 'checking' });
+  } catch (e) {
+    if (e instanceof NuvionError && e.code === 'CONFLICT') {
+      const list = await listNuvionAccounts({ displayName, currency: 'NGN' });
+      acc = list.find(a => a.display_name === displayName);
+    }
+    if (!acc) throw e;
+  }
+
+  await Order.updateOne(
+    { _id: order._id },
+    { $set: { nuvionCollectionAccountId: acc.id, nuvionCollectionBan: acc.nuvion_ban } }
+  );
+  return { accountId: acc.id, nuvionBan: acc.nuvion_ban };
+}
+
+// ─── POST /orders/:id/pay ────────────────────────────────────────────────────
+
 export async function startPayment(orderId: string, userId: string): Promise<StartPaymentResult> {
   const order = await loadOrder(orderId);
   if (!isBuyer(order, userId)) throw fail(403, 'This is not your order');
@@ -110,14 +125,12 @@ export async function startPayment(orderId: string, userId: string): Promise<Sta
     throw fail(409, 'This order can no longer be paid');
   }
 
-  const buyerId = await paylukIdOf(userId);
-  if (!buyerId) throw fail(422, 'Payment profile required', 'PAYLUK_PROFILE_REQUIRED');
+  const buyer = await ensureUserNuvionAccount(userId);
+  if (!buyer) throw fail(422, 'Payment profile required', 'NUVION_PROFILE_REQUIRED');
 
-  const paymentType = order.paymentType === 'normal' ? 'normal' : 'protected';
-  const itemsTotal = itemsTotalOf(order);
-  const additionalFee = additionalFeeOf(order);
+  const seller = await sellerNuvionAccount(order);
+  if (!seller) throw fail(422, 'This shop cannot take payments yet.', 'PRODUCT_NOT_AVAILABLE');
 
-  // The stock hold may have expired while the buyer was away: take it again.
   if (!order.stockReserved) {
     await holdItems(order.items);
     await Order.updateOne(
@@ -126,84 +139,64 @@ export async function startPayment(orderId: string, userId: string): Promise<Sta
     );
   }
 
-  // Normal: seller pays Payluk's fee. Buyer-Protected: the product's setting.
-  const firstProduct: any = await Product.findById(order.items[0]?.product)
-    .select('whoPays maxDelivery deliveryTimeline')
-    .lean();
-  const whoPays = paymentType === 'normal' ? 'seller' : firstProduct?.whoPays || 'buyer';
+  const { accountId } = await getOrCreateOrderCollectionAccount(order);
 
-  // Reuse the order's escrow while it is still unpaid and matches the order.
-  let escrow: Escrow | null = null;
-  if (order.paylukPaymentToken) {
-    try {
-      escrow = await verifyEscrow(order.paylukPaymentToken);
-    } catch (e) {
-      if (!(e instanceof PaylukError && e.code === 'NOT_FOUND')) throw e;
+  let accountNumber = order.nuvionAccountNumber || null;
+  let bankName = order.nuvionBankName || null;
+  let accountName = order.nuvionAccountName || null;
+
+  if (!accountNumber) {
+    let details = await getOrCreateAccountDetails(accountId);
+    if (details.status !== 'active' || !details.account_number) {
+      // Brief poll in case Nuvion activates NGN virtual account within ~1s
+      for (let i = 0; i < 2; i++) {
+        await new Promise(r => setTimeout(r, 700));
+        const list = await listAccountDetails({ accountId });
+        const active = list.find(d => d.status === 'active' && d.account_number);
+        if (active) {
+          details = active;
+          break;
+        }
+      }
     }
-    if (escrow && isFunded(escrow)) {
-      await applyEscrowState(order, escrow);
-      throw fail(409, 'This order is already paid', 'ALREADY_PAID');
+
+    if (details.account_number) {
+      accountNumber = details.account_number;
+      bankName = details.issuer?.name || details.issuer?.short_name || 'Nuvion Bank';
+      accountName = details.beneficiary_name || details.name || 'URA Marketplace';
+      await Order.updateOne(
+        { _id: order._id },
+        {
+          $set: {
+            nuvionAccountNumber: accountNumber,
+            nuvionBankName: bankName,
+            nuvionAccountName: accountName,
+          },
+        }
+      );
     }
-    const reusable =
-      escrow &&
-      escrow.state === 'AWAITING_PAYMENT' &&
-      escrow.amount === itemsTotal &&
-      escrow.whoPays === whoPays &&
-      (escrow.totalQuantity == null || Number(escrow.totalQuantity) === 1);
-    if (!reusable) escrow = null;
   }
 
-  if (!escrow) {
-    const sellerId = await sellerPaylukId(order);
-    if (!sellerId) throw fail(422, 'This shop cannot take payments yet.', 'PRODUCT_NOT_AVAILABLE');
-    const itemsText = order.items.map(i => `${i.name} x${i.quantity}`).join(', ');
-    escrow = await createEscrow({
-      sellerCustomerId: sellerId,
-      amount: itemsTotal,
-      purpose: `URA order ${order.orderNumber}`,
-      description: itemsText,
-      whoPays,
-      ...toPaylukDeliveryWindow(firstProduct?.maxDelivery, firstProduct?.deliveryTimeline),
-    });
-    // Save the escrow at once, so a failure below can reuse it next time.
-    await Order.updateOne(
-      { _id: order._id },
-      { $set: { paylukEscrowId: escrow.id, paylukPaymentToken: escrow.paymentToken } }
-    );
-  }
-
-  if (escrow.additionalFee !== additionalFee) {
-    escrow = await setAdditionalFee(escrow.paymentToken, additionalFee);
-  }
-
-  // A unique reference per checkout attempt: the order id, then -2, -3 …
-  const attempt = (order.paylukReferences?.length ?? 0) + 1;
-  const reference = attempt === 1 ? String(order._id) : `${order._id}-${attempt}`;
-  await Order.updateOne(
-    { _id: order._id },
-    {
-      $push: { paylukReferences: reference },
-      $set: { paylukState: escrow.state, paylukStatus: escrow.status },
-    }
-  );
-
+  const paymentType = order.paymentType === 'normal' ? 'normal' : 'protected';
   return {
-    paymentToken: escrow.paymentToken,
-    reference,
-    amountToPay: amountToPay(escrow),
-    breakdown: breakdownFor(order, escrow),
-    customerId: buyerId,
+    reference: String(order._id),
+    amountToPay: order.totalAmount,
+    breakdown: breakdownFor(order),
+    customerId: buyer.accountId,
     paymentType,
+    bankTransfer: {
+      accountNumber,
+      bankName,
+      accountName,
+      status: accountNumber ? 'active' : 'pending',
+    },
   };
 }
 
 // ─── GET /orders/:id/payment-status ──────────────────────────────────────────
 
-// Each check is a Payluk call, and Payluk allows only 10 a minute for ALL of
-// URA. Ask Payluk at most every 20 seconds per order (3 a minute); the webhook
-// normally marks the order paid first, and this is only the fallback.
 const lastVerified = new Map<string, number>();
-const VERIFY_EVERY_MS = 20_000;
+const VERIFY_EVERY_MS = 12_000;
 
 export async function getPaymentStatus(orderId: string, userId: string) {
   let order = await loadOrder(orderId);
@@ -213,13 +206,42 @@ export async function getPaymentStatus(orderId: string, userId: string) {
 
   const key = String(order._id);
   const due = Date.now() - (lastVerified.get(key) ?? 0) >= VERIFY_EVERY_MS;
-  if (order.paymentStatus === 'pending' && order.paylukPaymentToken && due) {
+
+  if (order.paymentStatus === 'pending' && order.nuvionCollectionAccountId && due) {
     lastVerified.set(key, Date.now());
     try {
-      order = await applyEscrowState(order, await verifyEscrow(order.paylukPaymentToken));
+      // Also refresh virtual account number if it was pending
+      if (!order.nuvionAccountNumber) {
+        const list = await listAccountDetails({ accountId: order.nuvionCollectionAccountId });
+        const active = list.find(d => d.status === 'active' && d.account_number);
+        if (active?.account_number) {
+          await Order.updateOne(
+            { _id: order._id },
+            {
+              $set: {
+                nuvionAccountNumber: active.account_number,
+                nuvionBankName: active.issuer?.name || active.issuer?.short_name || 'Nuvion Bank',
+                nuvionAccountName: active.beneficiary_name || active.name || 'URA Marketplace',
+              },
+            }
+          );
+          order = (await Order.findById(order._id)) ?? order;
+        }
+      }
+
+      const { transfers } = await listTransfers({
+        ...(order.nuvionCollectionAccountId ? { accountId: order.nuvionCollectionAccountId } : {}),
+        type: 'inflow',
+        limit: 5,
+      });
+      const paidTx = transfers.find(
+        t => t.status === 'successful' && fromMinorUnits(t.amount) + 0.01 >= order.totalAmount
+      );
+      if (paidTx) {
+        order = await applyInflowToOrder(order, paidTx);
+      }
     } catch (e) {
-      // Payluk busy or down: report what we know; the webhook will catch up.
-      console.warn(`[payment-status] verify failed for ${key}:`, (e as Error).message);
+      console.warn(`[payment-status] Nuvion check failed for ${key}:`, (e as Error).message);
     }
   }
 
@@ -229,48 +251,67 @@ export async function getPaymentStatus(orderId: string, userId: string) {
     paymentType: order.paymentType ?? 'protected',
     payoutReleased: Boolean(order.payoutReleasedAt),
     disputeStatus: order.disputeStatus ?? null,
+    bankTransfer: order.nuvionAccountNumber
+      ? {
+          accountNumber: order.nuvionAccountNumber,
+          bankName: order.nuvionBankName ?? null,
+          accountName: order.nuvionAccountName ?? null,
+          status: 'active' as const,
+        }
+      : null,
   };
 }
 
 // ─── POST /orders/:id/pay-from-wallet ────────────────────────────────────────
 
-/** Pay from the buyer's Payluk wallet. Only ever runs when the buyer taps it. */
 export async function payFromWallet(orderId: string, userId: string) {
-  const order = await loadOrder(orderId);
+  let order = await loadOrder(orderId);
   if (!isBuyer(order, userId)) throw fail(403, 'This is not your order');
   if (order.paymentStatus === 'paid') throw fail(409, 'This order is already paid', 'ALREADY_PAID');
-  if (!order.paylukPaymentToken || !order.paylukEscrowId) {
-    throw fail(409, 'Start the payment first.', 'PAYMENT_NOT_STARTED');
+  if ([OrderStatus.CANCELLED, OrderStatus.REFUNDED].includes(order.status)) {
+    throw fail(409, 'This order can no longer be paid');
   }
-  const buyerId = await paylukIdOf(userId);
-  if (!buyerId) throw fail(422, 'Payment profile required', 'PAYLUK_PROFILE_REQUIRED');
 
-  // Read the escrow first: Payluk rejects any amount but the exact total.
-  const escrow = await verifyEscrow(order.paylukPaymentToken);
-  if (isFunded(escrow)) {
-    await applyEscrowState(order, escrow);
-    return getPaymentStatus(orderId, userId);
+  const buyer = await ensureUserNuvionAccount(userId);
+  if (!buyer) throw fail(422, 'Payment profile required', 'NUVION_PROFILE_REQUIRED');
+
+  const seller = await sellerNuvionAccount(order);
+  if (!seller) throw fail(422, 'This shop cannot take payments yet.', 'PRODUCT_NOT_AVAILABLE');
+
+  const account = await getNuvionAccount(buyer.accountId);
+  const availableNaira = fromMinorUnits(account.balance?.available ?? 0);
+  if (availableNaira + 0.01 < order.totalAmount) {
+    throw fail(400, 'Your wallet balance is not enough for this order.', 'INSUFFICIENT_BALANCE');
   }
-  if (escrow.state !== 'AWAITING_PAYMENT') throw fail(409, 'This order can no longer be paid');
 
-  try {
-    await payEscrowFromWallet({
-      buyerCustomerId: buyerId,
-      escrowId: escrow.id,
-      amount: amountToPay(escrow),
-      reference: `${order._id}-wallet-${(order.paylukReferences?.length ?? 0) + 1}`,
-    });
-  } catch (e) {
-    if (e instanceof PaylukError && /insufficient balance/i.test(e.message)) {
-      throw fail(400, 'Your wallet balance is not enough for this order.', 'INSUFFICIENT_BALANCE');
-    }
-    throw e;
+  const escrowAcc = await getPlatformEscrowAccount();
+  const tx = await createBookTransfer({
+    sourceAccountId: buyer.accountId,
+    recipientNuvionBan: escrowAcc.nuvionBan,
+    recipientName: 'URA Platform Escrow',
+    amountMinor: toMinorUnits(order.totalAmount),
+    currency: 'NGN',
+    narration: `Wallet payment for URA order ${order.orderNumber}`,
+    uniqueReference: `wallet-${String(order._id)}-${Date.now()}`,
+    meta: { orderId: String(order._id), orderNumber: order.orderNumber },
+  });
+
+  invalidateWalletCache(buyer.accountId);
+
+  await markOrderPaid(order._id, tx.id, {
+    provider: 'nuvion',
+    method: 'wallet',
+    transferId: tx.id,
+    amount: order.totalAmount,
+  });
+
+  order = (await Order.findById(order._id)) ?? order;
+  if (order.paymentType === 'normal') {
+    await enqueueRelease(order._id);
+  } else {
+    await scheduleRelease(order._id);
   }
-  invalidateWalletCache(buyerId);
 
-  // Payluk reports the escrow OPENED on success; confirm and apply it.
-  await applyEscrowState(order, await verifyEscrow(order.paylukPaymentToken));
-  lastVerified.set(String(order._id), Date.now());
   return getPaymentStatus(orderId, userId);
 }
 
@@ -291,29 +332,17 @@ export async function confirmReceived(orderId: string, userId: string) {
   if (['open', 'investigating'].includes(order.disputeStatus ?? '')) {
     throw fail(400, 'A problem was reported on this order. It is on hold until it is resolved.');
   }
-  if (!order.paylukPaymentToken || !order.paylukEscrowId)
-    throw fail(409, 'No payment found for this order');
-
-  const escrow = await verifyEscrow(order.paylukPaymentToken);
-  if (escrow.state !== 'OPENED' || escrow.status !== 'ONGOING') {
-    await applyEscrowState(order, escrow);
-    throw fail(409, 'This order cannot be confirmed right now.', 'NOT_CONFIRMABLE');
-  }
-  const buyerId = await paylukIdOf(userId);
-  if (!buyerId) throw fail(422, 'Payment profile required', 'PAYLUK_PROFILE_REQUIRED');
 
   await Order.updateOne(
     { _id: order._id },
     { $set: { releaseRequestedAt: new Date(), releaseRequestedBy: 'buyer' } }
   );
-  const after = await confirmEscrow(order.paylukEscrowId, buyerId);
-  const updated = await applyEscrowState(order, after.id ? after : escrow);
+  const updated = await releaseOrderToSeller(order, 'buyer');
   return { status: updated.status, payoutReleased: Boolean(updated.payoutReleasedAt) };
 }
 
 // ─── Disputes (Buyer-Protected) ──────────────────────────────────────────────
 
-/** Buyer opens a dispute; the seller can reply once one is open. */
 export async function submitOrderDispute(
   orderId: string,
   userId: string,
@@ -327,19 +356,13 @@ export async function submitOrderDispute(
   if (order.paymentType === 'normal') {
     throw fail(400, 'Normal Payment orders have no buyer protection.', 'NORMAL_PAYMENT');
   }
-  // Payluk: only the buyer opens (once); the seller replies once, after that.
   const allowed = orderActions(order, buyer ? 'buyer' : 'seller');
   if (buyer && !allowed.reportProblem)
     throw fail(400, 'A problem can no longer be reported on this order.');
   if (seller && !allowed.respondToProblem)
     throw fail(400, 'There is no open problem to respond to.');
   if (!message?.trim()) throw fail(400, 'Please describe the problem.');
-  if (!order.paylukPaymentToken) throw fail(409, 'No payment found for this order');
 
-  const customerId = await paylukIdOf(userId);
-  if (!customerId) throw fail(422, 'Payment profile required', 'PAYLUK_PROFILE_REQUIRED');
-
-  // Claim the one submission first, so a double tap can't send two.
   const field = buyer ? 'buyerReportedAt' : 'sellerRespondedAt';
   const claimed = await Order.updateOne(
     { _id: order._id, [field]: { $exists: false } },
@@ -347,25 +370,39 @@ export async function submitOrderDispute(
   );
   if (!claimed.modifiedCount) throw fail(409, 'This was already sent.', 'ALREADY_SENT');
 
-  let escrow: Escrow;
-  try {
-    escrow = await submitDispute({
-      paymentToken: order.paylukPaymentToken,
-      customerId,
-      message: message.trim(),
-      file: file
-        ? { buffer: file.buffer, filename: file.originalname, mimetype: file.mimetype }
-        : undefined,
-    });
-  } catch (e) {
-    await Order.updateOne({ _id: order._id }, { $unset: { [field]: 1 } });
-    throw e;
-  }
-  const updated = await applyEscrowState(
-    order,
-    escrow.id ? escrow : await verifyEscrow(order.paylukPaymentToken)
+  const sender = await User.findById(userId).select('firstName lastName').lean();
+  const senderName = sender
+    ? [sender.firstName, sender.lastName].filter(Boolean).join(' ').trim() || null
+    : null;
+  const proofUrl = file
+    ? `data:${file.mimetype};base64,${file.buffer.toString('base64')}`
+    : null;
+
+  const updated = await Order.findOneAndUpdate(
+    { _id: order._id },
+    {
+      $set: {
+        disputeStatus: buyer ? 'open' : 'investigating',
+        ...(buyer && !order.disputedAt ? { disputedAt: new Date() } : {}),
+      },
+      $push: {
+        disputeEntries: {
+          from: buyer ? 'buyer' : 'seller',
+          name: senderName,
+          message: message.trim(),
+          proofUrl,
+          at: new Date(),
+        },
+      },
+    },
+    { new: true }
   );
-  return { disputeStatus: updated.disputeStatus ?? null };
+
+  if (updated && buyer) {
+    notifyOrderEvent(updated, 'DISPUTED').catch(() => {});
+  }
+
+  return { disputeStatus: updated?.disputeStatus ?? null };
 }
 
 export async function getOrderDispute(orderId: string, userId: string) {
@@ -373,23 +410,18 @@ export async function getOrderDispute(orderId: string, userId: string) {
   if (!isBuyer(order, userId) && !(await isSeller(order, userId))) {
     throw fail(403, 'This is not your order');
   }
-  if (!order.paylukEscrowId || !order.disputeStatus) return { dispute: null };
-  const customerId = await paylukIdOf(userId);
-  if (!customerId) return { dispute: null };
-  // Payluk returns the escrow with a `dispute` list:
-  // [{ name, message, proofUrl, type: 'buyer' | 'seller', createdAt }].
-  const escrow = await getDispute(order.paylukEscrowId, customerId);
-  const entries = Array.isArray(escrow?.dispute) ? escrow.dispute : [];
+  if (!order.disputeStatus) return { dispute: null };
+  const entries = Array.isArray(order.disputeEntries) ? order.disputeEntries : [];
   return {
     dispute: {
       status: order.disputeStatus,
       openedAt: order.disputedAt ?? null,
-      entries: entries.map((m: any) => ({
-        from: m?.type === 'seller' ? 'seller' : 'buyer',
-        name: m?.name ?? null,
-        message: m?.message ?? null,
-        proofUrl: m?.proofUrl ?? null,
-        at: m?.createdAt ?? null,
+      entries: entries.map(m => ({
+        from: m.from,
+        name: m.name ?? null,
+        message: m.message ?? null,
+        proofUrl: m.proofUrl ?? null,
+        at: m.at ? new Date(m.at).toISOString() : null,
       })),
     },
   };
@@ -397,7 +429,6 @@ export async function getOrderDispute(orderId: string, userId: string) {
 
 // ─── POST /orders/:id/claim (seller, Buyer-Protected) ────────────────────────
 
-/** Seller claims the money one day after the delivery window (Payluk's rule). */
 export async function claimOrderFunds(orderId: string, userId: string) {
   const order = await loadOrder(orderId);
   if (!(await isSeller(order, userId))) throw fail(403, 'Only the seller can claim this order');
@@ -408,28 +439,16 @@ export async function claimOrderFunds(orderId: string, userId: string) {
   if (['open', 'investigating'].includes(order.disputeStatus ?? '')) {
     throw fail(409, 'This order has an open dispute.');
   }
-  if (!order.paylukPaymentToken) throw fail(409, 'No payment found for this order');
-  const sellerId = await paylukIdOf(userId);
-  if (!sellerId) throw fail(422, 'Payment profile required', 'PAYLUK_PROFILE_REQUIRED');
-
-  try {
-    const escrow = await claimEscrow(order.paylukPaymentToken, sellerId);
-    const updated = await applyEscrowState(
-      order,
-      escrow.id ? escrow : await verifyEscrow(order.paylukPaymentToken)
-    );
-    return { payoutReleased: Boolean(updated.payoutReleasedAt) };
-  } catch (e) {
-    if (e instanceof PaylukError && /cannot be claimed yet/i.test(e.message)) {
-      throw fail(400, 'You can claim this one day after the delivery window ends.', 'TOO_EARLY');
-    }
-    throw e;
+  if (order.claimableAt && Date.now() < new Date(order.claimableAt).getTime()) {
+    throw fail(400, 'You can claim this one day after the delivery window ends.', 'TOO_EARLY');
   }
+
+  const updated = await releaseOrderToSeller(order, 'auto');
+  return { payoutReleased: Boolean(updated.payoutReleasedAt) };
 }
 
 // ─── Cancel (buyer, unpaid) ──────────────────────────────────────────────────
 
-/** The buyer cancels an order they have not paid for. Its stock goes back. */
 export async function cancelOrder(orderId: string, userId: string) {
   const order = await loadOrder(orderId);
   if (!isBuyer(order, userId)) throw fail(403, 'This is not your order');
@@ -447,11 +466,6 @@ export async function cancelOrder(orderId: string, userId: string) {
 
 // ─── Reject (seller, paid Buyer-Protected, not shipped) ──────────────────────
 
-/**
- * The shop can't fill a paid order. Its stock goes back at once and the buyer
- * is told to tap "Get my money back". Payluk refunds only through a dispute
- * the buyer opens, so the refund itself is the buyer's one tap (requestRefund).
- */
 export async function rejectOrder(orderId: string, userId: string, reason?: string) {
   const order = await loadOrder(orderId);
   if (!(await isSeller(order, userId))) throw fail(403, 'Only the shop can reject this order');
@@ -484,7 +498,6 @@ export async function rejectOrder(orderId: string, userId: string, reason?: stri
   );
   if (!done) throw fail(409, 'This order can no longer be rejected.');
 
-  // Paid orders had their stock taken: put it back.
   for (const item of done.items) {
     await Product.updateOne({ _id: item.product }, { $inc: { stock: item.quantity } });
   }
@@ -494,61 +507,15 @@ export async function rejectOrder(orderId: string, userId: string, reason?: stri
 
 // ─── Get my money back (buyer, after the shop rejected) ─────────────────────
 
-/**
- * Payluk refunds only by resolving a dispute the buyer opened. So this opens
- * one for the buyer and URA resolves it as a full refund straight away
- * (delivery fee included: nothing was delivered).
- */
 export async function requestRefund(orderId: string, userId: string) {
   const order = await loadOrder(orderId);
   if (!isBuyer(order, userId)) throw fail(403, 'This is not your order');
   if (!orderActions(order, 'buyer').getRefund)
     throw fail(400, 'This order cannot be refunded here.');
-  if (!order.paylukPaymentToken || !order.paylukEscrowId)
-    throw fail(409, 'No payment found for this order');
-  const buyerId = await paylukIdOf(userId);
-  if (!buyerId) throw fail(422, 'Payment profile required', 'PAYLUK_PROFILE_REQUIRED');
 
-  const claimed = await Order.updateOne(
-    { _id: order._id, buyerReportedAt: { $exists: false } },
-    { $set: { buyerReportedAt: new Date() } }
-  );
-  if (!claimed.modifiedCount) throw fail(409, 'Your refund is already on its way.', 'ALREADY_SENT');
-
-  try {
-    await submitDispute({
-      paymentToken: order.paylukPaymentToken,
-      customerId: buyerId,
-      message: 'The shop rejected this order and could not fill it. Please refund me.',
-    });
-  } catch (e) {
-    await Order.updateOne({ _id: order._id }, { $unset: { buyerReportedAt: 1 } });
-    throw e;
-  }
-
-  try {
-    const escrow = await resolveDisputeAsRefund({
-      escrowId: order.paylukEscrowId,
-      resolution: `URA: the shop rejected order ${order.orderNumber}. Full refund to the buyer.`,
-      additionalFeeRefundable: true,
-    });
-    const updated = await applyEscrowState(
-      order,
-      escrow.id ? escrow : await verifyEscrow(order.paylukPaymentToken)
-    );
-    return {
-      refunded: updated.status === OrderStatus.REFUNDED,
-      pending: updated.status !== OrderStatus.REFUNDED,
-    };
-  } catch (e) {
-    // The dispute is open; a person must resolve it (e.g. not a super-admin key).
-    await flagOrder(
-      order._id,
-      `Refund after rejection needs resolving in Payluk: ${(e as Error).message}`.slice(0, 300)
-    );
-    await applyEscrowState(order, await verifyEscrow(order.paylukPaymentToken)).catch(
-      () => undefined
-    );
-    return { refunded: false, pending: true };
-  }
+  const updated = await refundOrderToBuyer(order, 'refunded');
+  return {
+    refunded: updated.status === OrderStatus.REFUNDED,
+    pending: updated.status !== OrderStatus.REFUNDED,
+  };
 }

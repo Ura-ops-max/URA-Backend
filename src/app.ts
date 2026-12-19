@@ -12,7 +12,7 @@ import http from 'http';
 import { socketService } from '@/services/socket.service';
 import { startImageIndexSweep } from '@/services/image-index-sweep.service';
 import { startStockHoldSweep } from '@/services/stock-hold.service';
-import { startPaylukWorker } from '@/services/payluk-jobs.service';
+import { startNuvionWorker } from '@/services/nuvion-jobs.service';
 import { startAutoReleaseJob } from '@/services/auto-release.service';
 import { startSeoReadinessJob } from '@/seo/readiness-job';
 
@@ -62,7 +62,7 @@ const limiter = rateLimit({
   },
   standardHeaders: true, // Return rate limit info in the `RateLimit-*` headers
   legacyHeaders: false, // Disable the `X-RateLimit-*` headers
-  // Never throttle Payluk's payment notifications (they're signature-checked);
+  // Never throttle payment/courier webhook notifications (they're signature-checked);
   // a blocked webhook would leave paid orders stuck on "awaiting payment".
   skip: req => req.path.startsWith('/api/v1/webhooks/') || req.path === '/health',
 });
@@ -73,7 +73,7 @@ app.use(limiter);
 app.use(
   express.json({
     limit: '10mb',
-    // Payluk signs the RAW request bytes (HMAC-SHA512). Keep them for the
+    // Nuvion and Chowdeck sign the RAW request bytes. Keep them for the
     // webhook route only, so the signature can be checked byte for byte.
     verify: (req, _res, buf) => {
       if ((req as any).originalUrl?.startsWith('/api/v1/webhooks/')) (req as any).rawBody = buf;
@@ -134,7 +134,7 @@ const startServer = async (): Promise<void> => {
       // Keep image search complete: embed any product that slipped through.
       startImageIndexSweep();
       startStockHoldSweep();
-      startPaylukWorker();
+      startNuvionWorker();
       startAutoReleaseJob();
       startSeoReadinessJob();
     });

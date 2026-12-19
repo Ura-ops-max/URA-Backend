@@ -8,7 +8,8 @@ export interface IUser extends Document {
   email: string;
   password?: string;
   phone: string;
-  paylukCustomerId?: string;
+  nuvionAccountId?: string;
+  nuvionBan?: string;
   bio?: string;
   googleId?: string;
   microsoftId?: string;
@@ -50,7 +51,8 @@ const userSchema = new Schema<IUser>(
     username: { type: String, required: true, unique: true, trim: true, lowercase: true },
     email: { type: String, required: true, unique: true, lowercase: true, trim: true },
     phone: { type: String, trim: true, required: false },
-    paylukCustomerId: { type: String, sparse: true, required: false },
+    nuvionAccountId: { type: String, sparse: true, required: false },
+    nuvionBan: { type: String, sparse: true, required: false },
     password: { type: String, select: false },
     googleId: { type: String, sparse: true, unique: true },
     microsoftId: { type: String, sparse: true, unique: true },

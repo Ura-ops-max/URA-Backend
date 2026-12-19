@@ -251,12 +251,12 @@ export const commitBulk = asyncHandler(async (req: Request, res: Response): Prom
   if (!owner) return;
 
   // Same rule as adding one product: the seller needs a payment profile.
-  const user = await User.findById(owner.userId).select('paylukCustomerId');
-  if (!user?.paylukCustomerId) {
+  const user = await User.findById(owner.userId).select('nuvionAccountId');
+  if (!user?.nuvionAccountId) {
     res.status(403).json({
       success: false,
-      code: 'PAYLUK_SETUP_REQUIRED',
-      message: 'Payment profile required to list products. Please complete your Payluk setup.',
+      code: 'NUVION_SETUP_REQUIRED',
+      message: 'Payment profile required to list products. Please complete your Nuvion setup.',
     });
     return;
   }
