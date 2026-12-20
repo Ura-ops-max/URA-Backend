@@ -405,6 +405,7 @@ export const markOrderReady = async (
   if (order.deliveryMethod === 'delivery' && order.deliveryProvider === 'chowdeck') {
     await bookChowdeck(order);
     order.status = OrderStatus.SHIPPED;
+    order.fulfilmentStatus = 'packed';
     await order.save();
     notifyOrderEvent(order, 'SHIPPED').catch(() => {});
   } else if (order.deliveryMethod === 'delivery') {
@@ -455,6 +456,7 @@ export const markOrderReady = async (
       throw e;
     }
     order.status = OrderStatus.SHIPPED;
+    order.fulfilmentStatus = 'packed';
     await order.save();
     notifyOrderEvent(order, 'SHIPPED').catch(() => {});
   } else if (mode === 'self_delivery') {
@@ -464,6 +466,7 @@ export const markOrderReady = async (
     notifyOrderEvent(order, 'SELLER_DELIVERING').catch(() => {});
   } else {
     order.status = OrderStatus.SHIPPED; // shown to people as "Ready for pickup"
+    order.fulfilmentStatus = 'ready';
     order.fulfilment = 'pickup';
     await order.save();
     notifyOrderEvent(order, 'READY_FOR_PICKUP').catch(() => {});

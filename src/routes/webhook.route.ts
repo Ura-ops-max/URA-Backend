@@ -20,6 +20,55 @@ const router = express.Router();
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+function safeEqualText(received: string, expected: string): boolean {
+  if (!received || !expected) return false;
+  const a = Buffer.from(received);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+/** Flutterwave uses the configured secret hash in `verif-hash` (not HMAC). */
+router.post('/flutterwave', async (req, res) => {
+  const secret = (process.env.FLUTTERWAVE_WEBHOOK_SECRET_HASH || '').trim();
+  const signature = String(req.headers['verif-hash'] || '');
+  if (!secret || !safeEqualText(signature, secret)) {
+    return res.status(401).json({ ok: false, message: 'Invalid signature' });
+  }
+
+  const event = String(req.body?.event || '');
+  const data = req.body?.data || {};
+  const transactionId = data?.id == null ? '' : String(data.id);
+  const txRef = typeof data?.tx_ref === 'string' ? data.tx_ref : '';
+  const environment = process.env.FLUTTERWAVE_ENVIRONMENT === 'production' ? 'production' : 'sandbox';
+  const key = transactionId
+    ? `flutterwave:${environment}:${transactionId}`
+    : `flutterwave:${crypto.createHash('sha256').update(JSON.stringify(req.body)).digest('hex')}`;
+
+  try {
+    await NuvionJob.create({
+      key,
+      type: 'webhook',
+      status: 'pending',
+      payload: {
+        provider: 'flutterwave',
+        event,
+        data: {
+          ...(transactionId ? { id: transactionId } : {}),
+          ...(txRef ? { tx_ref: txRef } : {}),
+          ...(typeof data?.meta?.order_id === 'string' ? { order_id: data.meta.order_id } : {}),
+        },
+      },
+      runAt: new Date(),
+      expiresAt: new Date(Date.now() + DAY_MS),
+    });
+  } catch (error: any) {
+    if (error?.code === 11000) return res.status(200).json({ ok: true, duplicate: true });
+    console.error('[webhook] could not persist Flutterwave event');
+    return res.status(500).json({ ok: false });
+  }
+  return res.status(200).json({ ok: true });
+});
+
 /** Constant-time check of x-nuvion-event-signature against `{timestamp}.{rawBody}`. */
 export function verifyNuvionSignature(
   rawBody: Buffer | undefined,

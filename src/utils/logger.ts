@@ -1,5 +1,6 @@
 import winston from 'winston';
 import DailyRotateFile from 'winston-daily-rotate-file';
+import path from 'path';
 import { config } from '@/config/env.config';
 
 const logFormat = winston.format.combine(
@@ -17,9 +18,10 @@ const consoleFormat = winston.format.combine(
 );
 
 const createRotateTransport = (level: string): DailyRotateFile => {
+  const logDir = process.env.LOG_DIR || 'logs';
   return new DailyRotateFile({
     level,
-    filename: `logs/${level}-%DATE%.log`,
+    filename: path.join(logDir, `${level}-%DATE%.log`),
     datePattern: 'YYYY-MM-DD',
     maxSize: '20m',
     maxFiles: '14d',

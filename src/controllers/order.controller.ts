@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { User } from '@/models/user-model';
-import { getOrCreateUserNuvionAccount } from '@/services/nuvion.service';
+import { ensureUserBankDetails } from '@/services/payment-sync.service';
 import { getAuthUserId } from '@/utils/request.utils';
 import * as orderService from '@/services/order.service';
 
@@ -35,12 +35,11 @@ export const setupPaylukCustomer = async (req: Request, res: Response) => {
     if (!dbUser.email)
       return res.status(400).json({ success: false, message: 'Email address is required' });
 
-    const acc = await getOrCreateUserNuvionAccount(String(dbUser._id));
-    const updates: Record<string, string> = {
-      phone,
-      nuvionAccountId: acc.id,
-      nuvionBan: acc.nuvion_ban,
-    };
+    const details = await ensureUserBankDetails(dbUser._id);
+    if (!details) {
+      return res.status(500).json({ success: false, message: 'Failed to set up payment profile' });
+    }
+    const updates: Record<string, string> = { phone };
     if (bodyFirstName?.trim()) updates.firstName = resolvedFirstName;
     if (bodyLastName?.trim()) updates.lastName = resolvedLastName;
     await User.updateOne({ _id: dbUser._id }, updates);
@@ -48,8 +47,13 @@ export const setupPaylukCustomer = async (req: Request, res: Response) => {
     return res.status(201).json({
       success: true,
       message: 'Payment profile created successfully',
-      nuvionAccountId: acc.id,
-      nuvionBan: acc.nuvion_ban,
+      nuvionAccountId: details.accountId,
+      nuvionBan: details.nuvionBan,
+      accountDetails: {
+        accountNumber: details.accountNumber,
+        bankName: details.bankName,
+        accountName: details.accountName,
+      },
     });
   } catch (error: any) {
     console.error('[setupNuvionAccount]:', error?.response?.data || error?.message);

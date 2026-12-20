@@ -84,14 +84,14 @@ export async function holdItems(items: HoldItem[]): Promise<void> {
  */
 export async function releaseUnpaidHolds(filter: Record<string, unknown>): Promise<number> {
   const candidates = await Order.find({ ...filter, paymentStatus: 'pending', stockReserved: true })
-    .select('_id')
+    .select('_id paymentMethod')
     .limit(SWEEP_BATCH)
     .lean();
   let released = 0;
   for (const c of candidates) {
     const order = await Order.findOneAndUpdate(
       { _id: c._id, paymentStatus: 'pending', stockReserved: true },
-      { $set: { stockReserved: false } }
+      { $set: { stockReserved: false, ...(c.paymentMethod === 'reservation' ? { pickupReservationStatus: 'expired', fulfilmentStatus: 'cancelled' } : {}) } }
     );
     if (!order) continue; // paid or released in the meantime
     await releaseItems(order.items);

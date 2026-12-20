@@ -1,0 +1,75 @@
+import {
+  createFlutterwaveCheckout,
+  isFlutterwaveCheckoutEnabled,
+  isFlutterwaveStoreRouteEnabled,
+  verifyFlutterwaveTransaction,
+} from '@/services/flutterwave.service';
+
+const original = { ...process.env };
+
+afterEach(() => {
+  for (const key of ['PUBLIC_CHECKOUT_ENABLED', 'PUBLIC_FLUTTERWAVE_ENABLED', 'FLUTTERWAVE_SETTLEMENT_APPROVED', 'FLUTTERWAVE_SECRET_KEY', 'FLUTTERWAVE_ACCOUNT_ID', 'FRONTEND_URL']) {
+    if (original[key] === undefined) delete process.env[key];
+    else process.env[key] = original[key];
+  }
+});
+
+const enableFixture = () => {
+  process.env.PUBLIC_CHECKOUT_ENABLED = 'true';
+  process.env.PUBLIC_FLUTTERWAVE_ENABLED = 'true';
+  process.env.FLUTTERWAVE_SETTLEMENT_APPROVED = 'true';
+  process.env.FLUTTERWAVE_SECRET_KEY = 'sandbox-fixture-secret';
+  process.env.FLUTTERWAVE_ACCOUNT_ID = 'merchant-test';
+  process.env.FRONTEND_URL = 'https://ura.example.test';
+};
+
+describe('Flutterwave Standard v3 adapter', () => {
+  it('stays disabled unless settlement approval and sandbox configuration are explicit', () => {
+    delete process.env.PUBLIC_CHECKOUT_ENABLED;
+    delete process.env.PUBLIC_FLUTTERWAVE_ENABLED;
+    delete process.env.FLUTTERWAVE_SETTLEMENT_APPROVED;
+    delete process.env.FLUTTERWAVE_SECRET_KEY;
+    expect(isFlutterwaveCheckoutEnabled()).toBe(false);
+  });
+
+  it('creates a hosted card checkout with an NGN amount converted from integer kobo', async () => {
+    enableFixture();
+    let sent: any;
+    const fetcher = (async (_url: string | URL | Request, init?: RequestInit) => {
+      sent = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ status: 'success', data: { link: 'https://checkout.flutterwave.com/v3/hosted/pay/fixture' } }), { status: 200 });
+    }) as typeof fetch;
+    const checkout = await createFlutterwaveCheckout({
+      txRef: 'URA-order-attempt-1', amountKobo: 1150000, email: 'buyer@example.test',
+      redirectUrl: 'https://ura.example.test/payments/complete', storeName: 'Test Store', orderId: 'order-id',
+      subaccountId: 'approved-seller-test', merchantChargeKobo: 115000,
+    }, fetcher);
+
+    expect(sent.amount).toBe('11500.00');
+    expect(sent.currency).toBe('NGN');
+    expect(sent.tx_ref).toBe('URA-order-attempt-1');
+    expect(sent.payment_options).toBe('card');
+    expect(sent.session_duration).toBe(30);
+    expect(sent.subaccounts).toEqual([{ id: 'approved-seller-test', transaction_charge_type: 'flat_subaccount', transaction_charge: 1150 }]);
+    expect(checkout.txRef).toBe('URA-order-attempt-1');
+  });
+
+  it('requires a store-specific approved subaccount and reviewed terms', () => {
+    enableFixture();
+    const approvedAt = new Date();
+    expect(isFlutterwaveStoreRouteEnabled({ checkout: { flutterwave: { status: 'active', subaccountId: 'seller', approvedAt, termsVersion: 'v1' } } })).toBe(true);
+    expect(isFlutterwaveStoreRouteEnabled({ checkout: { flutterwave: { status: 'active', approvedAt, termsVersion: 'v1' } } })).toBe(false);
+    expect(isFlutterwaveStoreRouteEnabled({ checkout: { flutterwave: { status: 'under_review', subaccountId: 'seller', approvedAt, termsVersion: 'v1' } } })).toBe(false);
+  });
+
+  it('confirms only an exact successful amount, currency, and transaction reference', async () => {
+    process.env.FLUTTERWAVE_SECRET_KEY = 'sandbox-fixture-secret';
+    const fetcher = (async () => new Response(JSON.stringify({
+      status: 'success', data: { id: 731, status: 'successful', tx_ref: 'URA-attempt-1', amount: 11500, currency: 'NGN', account_id: 'merchant-test' },
+    }), { status: 200 })) as typeof fetch;
+    await expect(verifyFlutterwaveTransaction({ transactionId: '731', txRef: 'URA-attempt-1', expectedAmountKobo: 1150000, currency: 'NGN', expectedAccountId: 'merchant-test' }, fetcher))
+      .resolves.toMatchObject({ result: 'confirmed', transactionId: '731', amountKobo: 1150000 });
+    await expect(verifyFlutterwaveTransaction({ transactionId: '731', txRef: 'URA-attempt-1', expectedAmountKobo: 1150001, currency: 'NGN', expectedAccountId: 'merchant-test' }, fetcher))
+      .resolves.toEqual({ result: 'review', reason: 'amount_mismatch' });
+  });
+});

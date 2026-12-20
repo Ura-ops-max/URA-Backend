@@ -4,25 +4,24 @@ import { User } from '@/models/user-model';
 import { Business } from '@/models/business-model';
 import { Product } from '@/models/product-model';
 import {
-  NuvionError,
   createBookTransfer,
-  createNuvionAccount,
   fromMinorUnits,
   getNuvionAccount,
-  getOrCreateAccountDetails,
   getPlatformEscrowAccount,
   listAccountDetails,
-  listNuvionAccounts,
   listTransfers,
   toMinorUnits,
 } from '@/services/nuvion.service';
 import {
+  PersistentBankDetails,
   applyInflowToOrder,
   enqueueRelease,
+  ensurePlatformEscrowBankDetails,
   ensureUserNuvionAccount,
   refundOrderToBuyer,
   releaseOrderToSeller,
   sellerNuvionAccount,
+  sellerNuvionBankDetails,
 } from '@/services/payment-sync.service';
 import { orderActions } from '@/services/order-view.service';
 import { markOrderPaid, notifyOrderEvent } from '@/services/order-events.service';
@@ -86,35 +85,6 @@ export interface StartPaymentResult {
   bankTransfer: BankTransferDetails;
 }
 
-async function getOrCreateOrderCollectionAccount(
-  order: IOrder
-): Promise<{ accountId: string; nuvionBan: string }> {
-  if (order.nuvionCollectionAccountId && order.nuvionCollectionBan) {
-    return {
-      accountId: order.nuvionCollectionAccountId,
-      nuvionBan: order.nuvionCollectionBan,
-    };
-  }
-
-  const displayName = `ura-order-${String(order._id)}`;
-  let acc;
-  try {
-    acc = await createNuvionAccount({ displayName, currency: 'NGN', type: 'checking' });
-  } catch (e) {
-    if (e instanceof NuvionError && e.code === 'CONFLICT') {
-      const list = await listNuvionAccounts({ displayName, currency: 'NGN' });
-      acc = list.find(a => a.display_name === displayName);
-    }
-    if (!acc) throw e;
-  }
-
-  await Order.updateOne(
-    { _id: order._id },
-    { $set: { nuvionCollectionAccountId: acc.id, nuvionCollectionBan: acc.nuvion_ban } }
-  );
-  return { accountId: acc.id, nuvionBan: acc.nuvion_ban };
-}
-
 // ─── POST /orders/:id/pay ────────────────────────────────────────────────────
 
 export async function startPayment(orderId: string, userId: string): Promise<StartPaymentResult> {
@@ -128,8 +98,22 @@ export async function startPayment(orderId: string, userId: string): Promise<Sta
   const buyer = await ensureUserNuvionAccount(userId);
   if (!buyer) throw fail(422, 'Payment profile required', 'NUVION_PROFILE_REQUIRED');
 
-  const seller = await sellerNuvionAccount(order);
-  if (!seller) throw fail(422, 'This shop cannot take payments yet.', 'PRODUCT_NOT_AVAILABLE');
+  const paymentType = order.paymentType === 'normal' ? 'normal' : 'protected';
+
+  // Phase 1 persistent accounts:
+  // - Normal Payment: buyer transfers directly to the seller's permanent NGN account.
+  //   Backend instantly splits delivery + platform fee back to URA's platform account.
+  // - Buyer-Protected Payment: buyer transfers directly to URA's permanent escrow account.
+  //   Funds are held until delivery confirmation / auto-release / seller claim.
+  let target: PersistentBankDetails | null = null;
+  if (paymentType === 'normal') {
+    target = await sellerNuvionBankDetails(order);
+    if (!target) throw fail(422, 'This shop cannot take payments yet.', 'PRODUCT_NOT_AVAILABLE');
+  } else {
+    const seller = await sellerNuvionAccount(order);
+    if (!seller) throw fail(422, 'This shop cannot take payments yet.', 'PRODUCT_NOT_AVAILABLE');
+    target = await ensurePlatformEscrowBankDetails();
+  }
 
   if (!order.stockReserved) {
     await holdItems(order.items);
@@ -139,45 +123,19 @@ export async function startPayment(orderId: string, userId: string): Promise<Sta
     );
   }
 
-  const { accountId } = await getOrCreateOrderCollectionAccount(order);
-
-  let accountNumber = order.nuvionAccountNumber || null;
-  let bankName = order.nuvionBankName || null;
-  let accountName = order.nuvionAccountName || null;
-
-  if (!accountNumber) {
-    let details = await getOrCreateAccountDetails(accountId);
-    if (details.status !== 'active' || !details.account_number) {
-      // Brief poll in case Nuvion activates NGN virtual account within ~1s
-      for (let i = 0; i < 2; i++) {
-        await new Promise(r => setTimeout(r, 700));
-        const list = await listAccountDetails({ accountId });
-        const active = list.find(d => d.status === 'active' && d.account_number);
-        if (active) {
-          details = active;
-          break;
-        }
-      }
+  await Order.updateOne(
+    { _id: order._id },
+    {
+      $set: {
+        nuvionCollectionAccountId: target.accountId,
+        nuvionCollectionBan: target.nuvionBan,
+        ...(target.accountNumber ? { nuvionAccountNumber: target.accountNumber } : {}),
+        ...(target.bankName ? { nuvionBankName: target.bankName } : {}),
+        ...(target.accountName ? { nuvionAccountName: target.accountName } : {}),
+      },
     }
+  );
 
-    if (details.account_number) {
-      accountNumber = details.account_number;
-      bankName = details.issuer?.name || details.issuer?.short_name || 'Nuvion Bank';
-      accountName = details.beneficiary_name || details.name || 'URA Marketplace';
-      await Order.updateOne(
-        { _id: order._id },
-        {
-          $set: {
-            nuvionAccountNumber: accountNumber,
-            nuvionBankName: bankName,
-            nuvionAccountName: accountName,
-          },
-        }
-      );
-    }
-  }
-
-  const paymentType = order.paymentType === 'normal' ? 'normal' : 'protected';
   return {
     reference: String(order._id),
     amountToPay: order.totalAmount,
@@ -185,10 +143,10 @@ export async function startPayment(orderId: string, userId: string): Promise<Sta
     customerId: buyer.accountId,
     paymentType,
     bankTransfer: {
-      accountNumber,
-      bankName,
-      accountName,
-      status: accountNumber ? 'active' : 'pending',
+      accountNumber: target.accountNumber,
+      bankName: target.bankName,
+      accountName: target.accountName,
+      status: target.accountNumber ? 'active' : 'pending',
     },
   };
 }
@@ -232,10 +190,23 @@ export async function getPaymentStatus(orderId: string, userId: string) {
       const { transfers } = await listTransfers({
         ...(order.nuvionCollectionAccountId ? { accountId: order.nuvionCollectionAccountId } : {}),
         type: 'inflow',
-        limit: 5,
+        limit: 15,
       });
+      // Only consider inflows that haven't already been claimed by another order.
+      const candidateIds = transfers.map(t => t.id);
+      const alreadyClaimed = await Order.find({
+        nuvionInflowTransferId: { $in: candidateIds },
+        _id: { $ne: order._id },
+      })
+        .select('nuvionInflowTransferId')
+        .lean();
+      const claimedSet = new Set(alreadyClaimed.map(o => o.nuvionInflowTransferId));
+
       const paidTx = transfers.find(
-        t => t.status === 'successful' && fromMinorUnits(t.amount) + 0.01 >= order.totalAmount
+        t =>
+          t.status === 'successful' &&
+          !claimedSet.has(t.id) &&
+          Math.abs(fromMinorUnits(t.amount) - order.totalAmount) <= 0.01
       );
       if (paidTx) {
         order = await applyInflowToOrder(order, paidTx);

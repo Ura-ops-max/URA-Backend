@@ -10,6 +10,9 @@ export interface IUser extends Document {
   phone: string;
   nuvionAccountId?: string;
   nuvionBan?: string;
+  nuvionAccountNumber?: string;
+  nuvionBankName?: string;
+  nuvionAccountName?: string;
   bio?: string;
   googleId?: string;
   microsoftId?: string;
@@ -53,6 +56,9 @@ const userSchema = new Schema<IUser>(
     phone: { type: String, trim: true, required: false },
     nuvionAccountId: { type: String, sparse: true, required: false },
     nuvionBan: { type: String, sparse: true, required: false },
+    nuvionAccountNumber: { type: String, sparse: true, required: false },
+    nuvionBankName: { type: String, required: false },
+    nuvionAccountName: { type: String, required: false },
     password: { type: String, select: false },
     googleId: { type: String, sparse: true, unique: true },
     microsoftId: { type: String, sparse: true, unique: true },
