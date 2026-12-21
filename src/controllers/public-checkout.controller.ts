@@ -27,7 +27,7 @@ export async function publicCheckoutCapabilities(req: Request, res: Response) {
   if (!business) return res.status(404).json({ success: false, message: 'Store not found.' });
   const checkoutEnabled = enabled();
   const card = checkoutEnabled && isFlutterwaveStoreRouteEnabled(business as any);
-  const pickupReservation = Boolean(business.checkout?.pickupReservationEnabled);
+  const pickupReservation = checkoutEnabled && Boolean(business.checkout?.pickupReservationEnabled);
   return res.status(200).json({
     success: true,
     methods: {
