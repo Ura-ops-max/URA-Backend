@@ -18,6 +18,7 @@ The guest order API, unpaid pickup reservation flow, and Flutterwave v3 split ad
 Keep these values off or empty:
 
 ```env
+PUBLIC_CHECKOUT_RELEASE_ENABLED=false
 PUBLIC_CHECKOUT_ENABLED=false
 PUBLIC_NUVION_BANK_TRANSFER_ENABLED=false
 PUBLIC_FLUTTERWAVE_ENABLED=false

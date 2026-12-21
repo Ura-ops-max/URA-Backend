@@ -17,6 +17,7 @@ import { notifyOrderEvent } from '@/services/order-events.service';
 import { User } from '@/models/user-model';
 
 const enabled = () =>
+  process.env.PUBLIC_CHECKOUT_RELEASE_ENABLED === 'true' &&
   process.env.PUBLIC_CHECKOUT_ENABLED === 'true' &&
   (process.env.GUEST_ORDER_ACCESS_SECRET || '').trim().length >= 32;
 const cents = (amount: number) => Math.round(amount * 100);
