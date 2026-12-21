@@ -3,7 +3,7 @@ import Order from '@/models/order-model';
 import { ProviderEvent } from '@/models/provider-event-model';
 import { flagOrder } from '@/services/payment-sync.service';
 import { markOrderPaid } from '@/services/order-events.service';
-import { verifyFlutterwaveTransaction } from '@/services/flutterwave.service';
+import { flutterwaveEnvironment, verifyFlutterwaveTransaction } from '@/services/flutterwave.service';
 
 export type FlutterwaveApplyResult = 'paid' | 'failed' | 'review' | 'ignored';
 
@@ -27,7 +27,8 @@ export async function applyFlutterwavePayment(
     txRef,
     expectedAmountKobo: attempt.amountKobo,
     currency: 'NGN',
-    expectedAccountId: String(process.env.FLUTTERWAVE_ACCOUNT_ID || ''),
+    expectedAccountId: String(attempt.providerAccountId || process.env.FLUTTERWAVE_ACCOUNT_ID || ''),
+    environment: attempt.providerEnvironment || flutterwaveEnvironment(),
   });
   if (verified.result === 'failed') {
     await Order.updateOne(
@@ -42,7 +43,7 @@ export async function applyFlutterwavePayment(
       { $set: { 'paymentAttempts.$.status': 'review' } }
     );
     await flagOrder(order._id, `Flutterwave payment requires review: ${verified.reason}`);
-    const environment = process.env.FLUTTERWAVE_ENVIRONMENT === 'production' ? 'production' : 'sandbox';
+    const environment = attempt.providerEnvironment || flutterwaveEnvironment();
     await ProviderEvent.updateOne(
       { provider: 'flutterwave', environment, financialTransactionId: transactionId },
       { $setOnInsert: { provider: 'flutterwave', environment, financialTransactionId: transactionId, providerReference: txRef, orderId: String(order._id), attemptReference: txRef, eventType: 'charge.completed', state: 'review', payloadDigest: crypto.createHash('sha256').update(`${transactionId}:${txRef}`).digest('hex') } },
@@ -51,7 +52,7 @@ export async function applyFlutterwavePayment(
     return 'review';
   }
 
-  const environment = process.env.FLUTTERWAVE_ENVIRONMENT === 'production' ? 'production' : 'sandbox';
+  const environment = attempt.providerEnvironment || flutterwaveEnvironment();
   try {
     await ProviderEvent.create({
       provider: 'flutterwave', environment, financialTransactionId: verified.transactionId,

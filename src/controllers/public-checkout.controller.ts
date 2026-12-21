@@ -11,7 +11,7 @@ import {
 } from '@/services/guest-order-access.service';
 import { holdExpiry, holdItems, releaseItems } from '@/services/stock-hold.service';
 import { quoteDelivery, anyCourierConfigured, type CourierProvider } from '@/services/courier.service';
-import { createFlutterwaveCheckout, isFlutterwaveStoreRouteEnabled } from '@/services/flutterwave.service';
+import { createFlutterwaveCheckout, flutterwaveAccountId, flutterwaveEnvironment, isFlutterwaveStoreRouteEnabled } from '@/services/flutterwave.service';
 import { applyFlutterwavePayment } from '@/services/flutterwave-payment.service';
 import { notifyOrderEvent } from '@/services/order-events.service';
 import { User } from '@/models/user-model';
@@ -351,6 +351,10 @@ export async function createPublicPaymentAttempt(req: Request, res: Response) {
 
   const txRef = `URA-${order.orderNumber}-${crypto.randomBytes(8).toString('hex')}`;
   const amountKobo = cents(order.totalAmount);
+  const environment = flutterwaveEnvironment();
+  const providerAccountId = flutterwaveAccountId(environment);
+  const settlementDestinationId = String(business.checkout!.flutterwave!.subaccountId!);
+  const platformChargeKobo = cents(order.deliveryFeeCharged || 0) + cents(order.platformFee || 0);
   const attempt = {
     provider: 'flutterwave' as const,
     method: 'card' as const,
@@ -359,6 +363,11 @@ export async function createPublicPaymentAttempt(req: Request, res: Response) {
     status: 'pending' as const,
     amountKobo,
     currency: 'NGN' as const,
+    providerEnvironment: environment,
+    providerAccountId,
+    settlementDestinationId,
+    platformChargeKobo,
+    providerApiVersion: 'v3',
     createdAt: new Date(),
   };
   const reserved = await Order.findOneAndUpdate(
@@ -407,8 +416,8 @@ export async function createPublicPaymentAttempt(req: Request, res: Response) {
       redirectUrl: redirect.toString(),
       storeName: String((await Business.findById(order.business).select('businessName').lean())?.businessName || 'URA store'),
       orderId: String(order._id),
-      subaccountId: business.checkout!.flutterwave!.subaccountId!,
-      merchantChargeKobo: cents(order.deliveryFeeCharged || 0) + cents(order.platformFee || 0),
+      subaccountId: settlementDestinationId,
+      platformChargeKobo,
     });
     await Order.updateOne(
       { _id: order._id, 'paymentAttempts.reference': txRef },

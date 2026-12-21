@@ -13,7 +13,7 @@ import {
 const original = { ...process.env };
 
 afterEach(() => {
-  for (const key of ['PUBLIC_CHECKOUT_ENABLED', 'PUBLIC_FLUTTERWAVE_ENABLED', 'FLUTTERWAVE_SETTLEMENT_APPROVED', 'FLUTTERWAVE_SECRET_KEY', 'FLUTTERWAVE_ACCOUNT_ID', 'FLUTTERWAVE_MERCHANT_SETUP_ENABLED', 'FRONTEND_URL']) {
+  for (const key of ['PUBLIC_CHECKOUT_ENABLED', 'PUBLIC_FLUTTERWAVE_ENABLED', 'FLUTTERWAVE_SETTLEMENT_APPROVED', 'FLUTTERWAVE_SECRET_KEY', 'FLUTTERWAVE_ACCOUNT_ID', 'FLUTTERWAVE_SANDBOX_SECRET_KEY', 'FLUTTERWAVE_PRODUCTION_SECRET_KEY', 'FLUTTERWAVE_SANDBOX_ACCOUNT_ID', 'FLUTTERWAVE_PRODUCTION_ACCOUNT_ID', 'FLUTTERWAVE_ENVIRONMENT', 'FLUTTERWAVE_MERCHANT_SETUP_ENABLED', 'FRONTEND_URL']) {
     if (original[key] === undefined) delete process.env[key];
     else process.env[key] = original[key];
   }
@@ -62,7 +62,7 @@ describe('Flutterwave Standard v3 adapter', () => {
     const checkout = await createFlutterwaveCheckout({
       txRef: 'URA-order-attempt-1', amountKobo: 1150000, email: 'buyer@example.test',
       redirectUrl: 'https://ura.example.test/payments/complete', storeName: 'Test Store', orderId: 'order-id',
-      subaccountId: 'approved-seller-test', merchantChargeKobo: 115000,
+      subaccountId: 'approved-seller-test', platformChargeKobo: 115000,
     }, fetcher);
 
     expect(sent.amount).toBe('11500.00');
@@ -70,7 +70,7 @@ describe('Flutterwave Standard v3 adapter', () => {
     expect(sent.tx_ref).toBe('URA-order-attempt-1');
     expect(sent.payment_options).toBe('card');
     expect(sent.session_duration).toBe(30);
-    expect(sent.subaccounts).toEqual([{ id: 'approved-seller-test', transaction_charge_type: 'flat_subaccount', transaction_charge: 1150 }]);
+    expect(sent.subaccounts).toEqual([{ id: 'approved-seller-test', transaction_charge_type: 'flat', transaction_charge: 1150 }]);
     expect(checkout.txRef).toBe('URA-order-attempt-1');
   });
 
@@ -93,6 +93,20 @@ describe('Flutterwave Standard v3 adapter', () => {
       .resolves.toEqual({ result: 'review', reason: 'amount_mismatch' });
   });
 
+  it('verifies an in-flight sandbox attempt with its sandbox key after production is selected', async () => {
+    process.env.FLUTTERWAVE_ENVIRONMENT = 'production';
+    process.env.FLUTTERWAVE_SECRET_KEY = 'production-current-key';
+    process.env.FLUTTERWAVE_SANDBOX_SECRET_KEY = 'sandbox-attempt-key';
+    let authorization = '';
+    const fetcher = (async (_url: string | URL | Request, init?: RequestInit) => {
+      authorization = String((init?.headers as Record<string, string>)?.Authorization || '');
+      return new Response(JSON.stringify({ status: 'success', data: { id: 731, status: 'successful', tx_ref: 'URA-old-attempt', amount: 11500, currency: 'NGN', account_id: 'sandbox-account' } }), { status: 200 });
+    }) as typeof fetch;
+    await expect(verifyFlutterwaveTransaction({ transactionId: '731', txRef: 'URA-old-attempt', expectedAmountKobo: 1150000, currency: 'NGN', expectedAccountId: 'sandbox-account', environment: 'sandbox' }, fetcher))
+      .resolves.toMatchObject({ result: 'confirmed' });
+    expect(authorization).toBe('Bearer sandbox-attempt-key');
+  });
+
   it('lists Nigerian banks and resolves an account using server credentials', async () => {
     enableMerchantSetupFixture();
     const calls: { url: string; init?: RequestInit }[] = [];
@@ -111,7 +125,7 @@ describe('Flutterwave Standard v3 adapter', () => {
     expect((calls[1].init?.headers as Record<string, string>).Authorization).toBe('Bearer sandbox-fixture-secret');
   });
 
-  it('reuses a matching subaccount or creates one with seller receiving the full default split', async () => {
+  it('reuses a matching subaccount or creates one with no default platform commission', async () => {
     enableMerchantSetupFixture();
     let createBody: any;
     const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -124,6 +138,6 @@ describe('Flutterwave Standard v3 adapter', () => {
 
     await expect(findFlutterwaveSubaccount('044', '0123456789', 'Test Store', fetcher)).resolves.toEqual({ id: 'RS-existing', bankName: 'Access Bank', fullName: 'Test Store' });
     await expect(createFlutterwaveSubaccount({ accountBank: '044', accountNumber: '0123456789', businessName: 'Test Store', businessEmail: 'store@example.test', businessMobile: '08000000000' }, fetcher)).resolves.toMatchObject({ id: 'RS-created' });
-    expect(createBody).toMatchObject({ account_bank: '044', account_number: '0123456789', country: 'NG', split_type: 'percentage', split_value: 1 });
+    expect(createBody).toMatchObject({ account_bank: '044', account_number: '0123456789', country: 'NG', split_type: 'percentage', split_value: 0 });
   });
 });

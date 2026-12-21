@@ -2,6 +2,8 @@
 
 The guest order API, unpaid pickup reservation flow, and Flutterwave v3 split adapter are staged behind server-side gates. They are not a live checkout rollout. Existing authenticated order routes and legacy Payluk order mappings remain in place.
 
+Each new Flutterwave attempt stores the provider environment, merchant account ID, subaccount ID, platform charge in kobo and API version. Keep sandbox and production verification credentials available separately until all attempts in that environment have settled or been reconciled; changing the selected environment must not make an in-flight attempt unverifiable.
+
 ## Routes
 
 - `POST /api/v1/public/stores/:slug/orders` prices product IDs and quantities from the database, prices delivery on the server, reserves stock, and returns an order-scoped credential once.
@@ -31,13 +33,19 @@ GUEST_ORDER_ACCESS_SECRET=
 FLUTTERWAVE_SECRET_KEY=
 FLUTTERWAVE_WEBHOOK_SECRET_HASH=
 FLUTTERWAVE_ACCOUNT_ID=
+FLUTTERWAVE_SANDBOX_SECRET_KEY=
+FLUTTERWAVE_PRODUCTION_SECRET_KEY=
+FLUTTERWAVE_SANDBOX_ACCOUNT_ID=
+FLUTTERWAVE_PRODUCTION_ACCOUNT_ID=
 ```
 
-Flutterwave bank setup requires `FLUTTERWAVE_MERCHANT_SETUP_ENABLED=true` and a sandbox secret in staging. The owner can resolve and submit bank details; the full account number is sent to Flutterwave and is not stored by URA. Successful subaccount creation remains `under_review`; an administrator can activate it only after the global settlement approval and terms version are configured. Checkout sends a `flat_subaccount` fee rule using server-priced delivery and platform fee values. Each seller's marketplace eligibility, bank-account control, settlement destination, chargebacks, fee responsibility and reconciliation must be confirmed before activation. Nuvion bank transfer remains disabled because commercial NGN inflow capability and reference fidelity have not been verified. Guest checkout does not provision Nuvion accounts. New registration creates one inactive internal wallet profile; existing provider mappings remain untouched.
+Flutterwave bank setup requires `FLUTTERWAVE_MERCHANT_SETUP_ENABLED=true` and a sandbox secret in staging. The owner can resolve and submit bank details; the full account number is sent to Flutterwave and is not stored by URA. Successful subaccount creation remains `under_review`; an administrator can activate it only after the global settlement approval and terms version are configured. Checkout uses the `flat` transaction charge rule so the configured delivery and platform fee goes to URA's main account and the remainder goes to the seller subaccount. Do not change this to `flat_subaccount`, which allocates the fixed amount to the seller. Each seller's marketplace eligibility, bank-account control, settlement destination, chargebacks, fee responsibility and reconciliation must be confirmed before activation. Nuvion bank transfer remains disabled because commercial NGN inflow capability and reference fidelity have not been verified. Guest checkout does not provision Nuvion accounts. New registration creates one inactive internal wallet profile; existing provider mappings remain untouched.
 
 When neither a payment route nor pickup reservation is available, public checkout can create a purchase request without reserving stock or taking money. The seller receives the existing URA in-app, push and email notification. The customer can contact the store through WhatsApp when the store publishes a WhatsApp number. Set `PUBLIC_PURCHASE_REQUESTS_ENABLED=false` to disable these requests. A request becomes payable only after a payment route is enabled and the customer refreshes availability.
 
 `src/scripts/checkout-readiness-report.ts` is a read-only owner/store/legacy unsettled-order inventory. `src/scripts/backfill-wallet-profiles.ts` is resumable and dry-run by default; use `--apply` only on an authorised target after review. Neither script contacts providers.
+
+Before enabling payment routes, run `bun run payments:migrate-indexes` as a dry run, resolve any duplicate wallet owners or provider transaction keys, then run `bun run payments:migrate-indexes --apply` against the reviewed database to create the unique indexes. The migration does not provision provider accounts or move money.
 
 ## Before a pilot
 

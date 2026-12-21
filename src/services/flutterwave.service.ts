@@ -8,7 +8,7 @@ export interface FlutterwaveCheckoutInput {
   storeName: string;
   orderId: string;
   subaccountId: string;
-  merchantChargeKobo: number;
+  platformChargeKobo: number;
 }
 
 export interface FlutterwaveVerificationInput {
@@ -17,6 +17,7 @@ export interface FlutterwaveVerificationInput {
   expectedAmountKobo: number;
   currency: 'NGN';
   expectedAccountId: string;
+  environment?: 'sandbox' | 'production';
 }
 
 export type FlutterwaveVerification =
@@ -27,7 +28,18 @@ export type FlutterwaveVerification =
 type FetchLike = typeof fetch;
 
 const apiUrl = 'https://api.flutterwave.com/v3';
-const secret = () => (process.env.FLUTTERWAVE_SECRET_KEY || '').trim();
+const activeEnvironment = (): 'sandbox' | 'production' => process.env.FLUTTERWAVE_ENVIRONMENT === 'production' ? 'production' : 'sandbox';
+const secret = (environment = activeEnvironment()) => {
+  const configured = (process.env[`FLUTTERWAVE_${environment.toUpperCase()}_SECRET_KEY`] || '').trim();
+  if (configured) return configured;
+  return environment === activeEnvironment() ? (process.env.FLUTTERWAVE_SECRET_KEY || '').trim() : '';
+};
+export const flutterwaveAccountId = (environment = activeEnvironment()) => {
+  const configured = (process.env[`FLUTTERWAVE_${environment.toUpperCase()}_ACCOUNT_ID`] || '').trim();
+  if (configured) return configured;
+  return environment === activeEnvironment() ? (process.env.FLUTTERWAVE_ACCOUNT_ID || '').trim() : '';
+};
+export const flutterwaveEnvironment = activeEnvironment;
 
 export interface FlutterwaveBank { code: string; name: string }
 export interface FlutterwaveResolvedAccount { accountNumber: string; accountName: string }
@@ -43,7 +55,7 @@ export function isFlutterwaveCheckoutEnabled(): boolean {
     process.env.PUBLIC_FLUTTERWAVE_ENABLED === 'true' &&
     process.env.FLUTTERWAVE_SETTLEMENT_APPROVED === 'true' &&
     Boolean(secret()) &&
-    Boolean((process.env.FLUTTERWAVE_ACCOUNT_ID || '').trim())
+    Boolean(flutterwaveAccountId())
   );
 }
 
@@ -131,9 +143,11 @@ export async function createFlutterwaveSubaccount(input: {
       business_email: input.businessEmail,
       business_mobile: input.businessMobile,
       country: 'NG',
-      // Each checkout overrides this with the reviewed URA fee for that order.
+      // No default commission: each checkout supplies its reviewed flat URA
+      // fee. If that override is absent, the seller should receive the full
+      // transaction rather than an undocumented percentage.
       split_type: 'percentage',
-      split_value: 1,
+      split_value: 0,
     }),
   }, fetcher);
   const row = result?.data;
@@ -151,7 +165,7 @@ export async function createFlutterwaveCheckout(
     throw new Error('Flutterwave amount must be a positive integer number of kobo');
   }
   if (!input.email || !input.email.includes('@')) throw new Error('A valid customer email is required');
-  if (!input.subaccountId || !Number.isSafeInteger(input.merchantChargeKobo) || input.merchantChargeKobo < 0 || input.merchantChargeKobo >= input.amountKobo) {
+  if (!input.subaccountId || !Number.isSafeInteger(input.platformChargeKobo) || input.platformChargeKobo < 0 || input.platformChargeKobo >= input.amountKobo) {
     throw new Error('An approved merchant split is required for Flutterwave checkout');
   }
   const redirect = new URL(input.redirectUrl);
@@ -175,8 +189,11 @@ export async function createFlutterwaveCheckout(
         session_duration: 30,
         subaccounts: [{
           id: input.subaccountId,
-          transaction_charge_type: 'flat_subaccount',
-          transaction_charge: input.merchantChargeKobo / 100,
+          // `flat` allocates this commission to URA's main account and sends
+          // the remainder to the seller subaccount. `flat_subaccount` reverses
+          // that direction and would route the platform fee to the seller.
+          transaction_charge_type: 'flat',
+          transaction_charge: input.platformChargeKobo / 100,
         }],
         meta: { order_id: input.orderId },
         customizations: { title: input.storeName.slice(0, 35), description: `Order ${input.txRef}` },
@@ -199,11 +216,12 @@ export async function verifyFlutterwaveTransaction(
   input: FlutterwaveVerificationInput,
   fetcher: FetchLike = fetch
 ): Promise<FlutterwaveVerification> {
-  if (!secret()) throw new Error('Flutterwave verification is not configured');
+  const verificationSecret = secret(input.environment);
+  if (!verificationSecret) throw new Error('Flutterwave verification is not configured for this attempt environment');
   if (!/^\d+$/.test(input.transactionId)) return { result: 'failed' };
   const result = await requestJson(
     `${apiUrl}/transactions/${encodeURIComponent(input.transactionId)}/verify`,
-    { method: 'GET', headers: { Authorization: `Bearer ${secret()}` } },
+    { method: 'GET', headers: { Authorization: `Bearer ${verificationSecret}` } },
     fetcher
   );
   const tx = result?.data;

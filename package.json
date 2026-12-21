@@ -8,6 +8,7 @@
     "build": "tsc",
     "start": "node dist/app.js",
     "start:prod": "NODE_ENV=production node dist/app.js",
+    "payments:migrate-indexes": "bun run src/scripts/migrate-payment-routing-indexes.ts",
     "test": "jest",
     "test:watch": "jest --watch",
     "test:coverage": "jest --coverage",

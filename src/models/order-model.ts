@@ -31,6 +31,11 @@ export interface IPaymentAttempt {
   status: 'pending' | 'paid' | 'failed' | 'review' | 'unknown';
   amountKobo: number;
   currency: 'NGN';
+  providerEnvironment?: 'sandbox' | 'production';
+  providerAccountId?: string;
+  settlementDestinationId?: string;
+  platformChargeKobo?: number;
+  providerApiVersion?: string;
   providerTransactionId?: string;
   checkoutUrl?: string;
   createdAt: Date;
@@ -245,6 +250,11 @@ const OrderSchema: Schema = new Schema(
         status: { type: String, enum: ['pending', 'paid', 'failed', 'review', 'unknown'], default: 'pending' },
         amountKobo: { type: Number, required: true },
         currency: { type: String, enum: ['NGN'], default: 'NGN' },
+        providerEnvironment: { type: String, enum: ['sandbox', 'production'] },
+        providerAccountId: { type: String },
+        settlementDestinationId: { type: String },
+        platformChargeKobo: { type: Number, min: 0 },
+        providerApiVersion: { type: String },
         providerTransactionId: String,
         checkoutUrl: String,
         createdAt: { type: Date, default: Date.now },
