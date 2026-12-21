@@ -4,6 +4,14 @@ import { BusinessMembership } from '@/models/business-membership-model';
 import Order from '@/models/order-model';
 import { WalletProfile } from '@/models/wallet-profile-model';
 import { markOrderPaid } from '@/services/order-events.service';
+import { isAdminUser } from '@/utils/admin.utils';
+import {
+  createFlutterwaveSubaccount,
+  findFlutterwaveSubaccount,
+  isFlutterwaveMerchantSetupEnabled,
+  listFlutterwaveBanks,
+  resolveFlutterwaveBankAccount,
+} from '@/services/flutterwave.service';
 
 const actorId = (req: Request) => String((req as any).user?._id || '');
 
@@ -11,7 +19,7 @@ export async function getMerchantPaymentSetup(req: Request, res: Response) {
   const userId = actorId(req);
   const [wallet, businesses] = await Promise.all([
     WalletProfile.findOne({ owner: userId }).select('currency status').lean(),
-    Business.find({ owner: userId }).select('businessName slug checkout.pickupReservationEnabled checkout.flutterwave.status checkout.nuvion.status').lean(),
+    Business.find({ owner: userId }).select('businessName slug contact checkout.pickupReservationEnabled checkout.flutterwave.status checkout.flutterwave.bankName checkout.flutterwave.accountNumberLast4 checkout.nuvion.status').lean(),
   ]);
   return res.status(200).json({
     success: true,
@@ -21,10 +29,127 @@ export async function getMerchantPaymentSetup(req: Request, res: Response) {
       name: store.businessName,
       slug: store.slug,
       pickupReservationEnabled: Boolean(store.checkout?.pickupReservationEnabled),
-      flutterwave: { status: store.checkout?.flutterwave?.status || 'setup_required', nextAction: 'Complete the approved seller bank and marketplace review.' },
+      flutterwave: { status: store.checkout?.flutterwave?.status || 'setup_required', bankName: store.checkout?.flutterwave?.bankName || null, accountNumberLast4: store.checkout?.flutterwave?.accountNumberLast4 || null, nextAction: store.checkout?.flutterwave?.status === 'under_review' ? 'URA is reviewing this bank destination before enabling split payments.' : 'Connect a bank account to receive sales directly.' },
       nuvion: { status: store.checkout?.nuvion?.status || 'setup_required', nextAction: 'Complete legal merchant verification and confirm commercial NGN inflows.' },
     })),
   });
+}
+
+const normalized = (value: unknown) => String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
+
+export async function getFlutterwaveBanks(_req: Request, res: Response) {
+  try {
+    const banks = await listFlutterwaveBanks();
+    return res.status(200).json({ success: true, banks });
+  } catch {
+    return res.status(503).json({ success: false, code: 'FLUTTERWAVE_SETUP_UNAVAILABLE', message: 'Bank setup is temporarily unavailable.' });
+  }
+}
+
+export async function resolveMerchantBank(req: Request, res: Response) {
+  const userId = actorId(req);
+  const businessId = String(req.params.businessId || '');
+  const business = await Business.findOne({ _id: businessId, owner: userId }).select('_id').lean();
+  if (!business) return res.status(404).json({ success: false, message: 'Store not found.' });
+  const bankCode = String(req.body?.bankCode || '').trim();
+  const accountNumber = String(req.body?.accountNumber || '').trim();
+  try {
+    const account = await resolveFlutterwaveBankAccount(bankCode, accountNumber);
+    return res.status(200).json({ success: true, accountName: account.accountName, accountNumberLast4: accountNumber.slice(-4) });
+  } catch {
+    return res.status(400).json({ success: false, message: 'Could not verify those bank details. Check the bank and account number.' });
+  }
+}
+
+/**
+ * The full account number is forwarded to Flutterwave and is never stored or logged.
+ * A resolved name is not proof of ownership, so a successful provider response is
+ * saved as under_review and cannot receive checkout traffic until an admin approves it.
+ */
+export async function connectMerchantBank(req: Request, res: Response) {
+  const userId = actorId(req);
+  const businessId = String(req.params.businessId || '');
+  const bankCode = String(req.body?.bankCode || '').trim();
+  const accountNumber = String(req.body?.accountNumber || '').trim();
+  const accountNameConfirmation = String(req.body?.accountNameConfirmation || '').trim();
+  if (req.body?.confirmAuthorized !== true) {
+    return res.status(400).json({ success: false, message: 'Confirm that you are authorised to connect this bank account.' });
+  }
+  if (!/^\d{10}$/.test(accountNumber) || !/^[A-Za-z0-9_-]{2,10}$/.test(bankCode)) {
+    return res.status(400).json({ success: false, message: 'Enter a valid Nigerian bank and 10 digit account number.' });
+  }
+  const business = await Business.findOne({ _id: businessId, owner: userId })
+    .select('businessName contact checkout.flutterwave.status checkout.flutterwave.subaccountId checkout.flutterwave.bankCode checkout.flutterwave.accountNumberLast4');
+  if (!business) return res.status(404).json({ success: false, message: 'Store not found.' });
+  if (!isFlutterwaveMerchantSetupEnabled()) {
+    return res.status(503).json({ success: false, code: 'FLUTTERWAVE_SETUP_UNAVAILABLE', message: 'Bank setup is not enabled for this environment.' });
+  }
+  const current = business.checkout?.flutterwave;
+  if (current?.status === 'active' || current?.status === 'under_review' || current?.status === 'setup_in_progress') {
+    if (current.bankCode === bankCode && current.accountNumberLast4 === accountNumber.slice(-4)) {
+      return res.status(200).json({ success: true, status: current.status, duplicate: true });
+    }
+    return res.status(409).json({ success: false, message: 'This store already has a bank setup request. Contact support to change it.' });
+  }
+  const claimed = await Business.findOneAndUpdate(
+    { _id: businessId, owner: userId, 'checkout.flutterwave.status': { $nin: ['setup_in_progress', 'under_review', 'active'] } },
+    { $set: { 'checkout.flutterwave.status': 'setup_in_progress' } },
+    { new: true }
+  );
+  if (!claimed) return res.status(409).json({ success: false, message: 'Bank setup is already being processed.' });
+
+  try {
+    const resolved = await resolveFlutterwaveBankAccount(bankCode, accountNumber);
+    if (normalized(resolved.accountName) !== normalized(accountNameConfirmation)) {
+      await Business.updateOne({ _id: businessId, owner: userId, 'checkout.flutterwave.status': 'setup_in_progress' }, { $set: { 'checkout.flutterwave.status': 'action_needed' } });
+      return res.status(409).json({ success: false, code: 'ACCOUNT_NAME_CHANGED', message: 'The resolved account name changed. Resolve the account again before confirming.' });
+    }
+    const email = String(business.contact?.email || '').trim();
+    const phone = String(business.contact?.phone || '').trim();
+    if (!email || !phone) {
+      await Business.updateOne({ _id: businessId, owner: userId, 'checkout.flutterwave.status': 'setup_in_progress' }, { $set: { 'checkout.flutterwave.status': 'action_needed' } });
+      return res.status(400).json({ success: false, code: 'STORE_CONTACT_REQUIRED', message: 'Add a store email and phone number before connecting a bank account.' });
+    }
+    const existing = await findFlutterwaveSubaccount(bankCode, accountNumber, business.businessName);
+    const subaccount = existing || await createFlutterwaveSubaccount({
+      accountBank: bankCode,
+      accountNumber,
+      businessName: business.businessName,
+      businessEmail: email,
+      businessMobile: phone,
+    });
+    await Business.updateOne(
+      { _id: businessId, owner: userId, 'checkout.flutterwave.status': 'setup_in_progress' },
+      { $set: {
+        'checkout.flutterwave.status': 'under_review',
+        'checkout.flutterwave.subaccountId': subaccount.id,
+        'checkout.flutterwave.bankCode': bankCode,
+        'checkout.flutterwave.bankName': subaccount.bankName,
+        'checkout.flutterwave.accountNumberLast4': accountNumber.slice(-4),
+      } }
+    );
+    return res.status(202).json({ success: true, status: 'under_review', bankName: subaccount.bankName, accountNumberLast4: accountNumber.slice(-4) });
+  } catch {
+    await Business.updateOne({ _id: businessId, owner: userId, 'checkout.flutterwave.status': 'setup_in_progress' }, { $set: { 'checkout.flutterwave.status': 'action_needed' } });
+    return res.status(503).json({ success: false, message: 'Could not connect this account. You can retry safely or contact support.' });
+  }
+}
+
+export async function approveFlutterwaveMerchantRoute(req: Request, res: Response) {
+  const userId = actorId(req);
+  if (!(await isAdminUser(userId))) return res.status(403).json({ success: false, message: 'Admins only.' });
+  const businessId = String(req.params.businessId || '');
+  const termsVersion = String(process.env.FLUTTERWAVE_SPLIT_TERMS_VERSION || '').trim();
+  if (process.env.FLUTTERWAVE_SETTLEMENT_APPROVED !== 'true' || !termsVersion) {
+    return res.status(503).json({ success: false, message: 'Flutterwave marketplace settlement and terms must be approved first.' });
+  }
+  const store = await Business.findOneAndUpdate(
+    { _id: businessId, 'checkout.flutterwave.status': 'under_review', 'checkout.flutterwave.subaccountId': { $exists: true } },
+    { $set: { 'checkout.flutterwave.status': 'active', 'checkout.flutterwave.approvedAt': new Date(), 'checkout.flutterwave.termsVersion': termsVersion, 'checkout.flutterwave.approvedBy': userId } },
+    { new: true }
+  ).select('_id checkout.flutterwave.status');
+  if (!store) return res.status(409).json({ success: false, message: 'No pending bank setup was found for this store.' });
+  return res.status(200).json({ success: true, status: 'active' });
 }
 
 export async function setPickupReservationAvailability(req: Request, res: Response) {

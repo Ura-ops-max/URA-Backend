@@ -17,6 +17,7 @@ import { config } from '@/config/env.config';
 import { shortName } from '@/services/order-view.service';
 
 export type OrderEvent =
+  | 'PURCHASE_REQUESTED'
   | 'RESERVED'
   | 'PAID'
   | 'SHIPPED'
@@ -197,6 +198,10 @@ export async function notifyOrderEvent(
       : ' Tap "Ready for pickup", or "I\'ll deliver it myself".';
 
   const copy: Record<OrderEvent, { buyer?: [string, string]; seller?: [string, string] }> = {
+    PURCHASE_REQUESTED: {
+      buyer: ['Purchase request sent', `Your request ${order.orderNumber} was sent to ${shopName}. No payment has been taken.`],
+      seller: ['New purchase request', `${buyerName} requested ${orderItemsSummary(order.items)} (${total}) on order ${order.orderNumber}. No payment has been taken. Contact the customer after confirming availability and payment setup.`],
+    },
     RESERVED: {
       buyer: ['Pickup reserved', `Your order ${order.orderNumber} is reserved for pickup. Payment has not been received.`],
       seller: ['Unpaid pickup reservation', `${buyerName} reserved order ${order.orderNumber}. Collect payment at pickup; this is not a paid order.`],

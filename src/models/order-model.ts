@@ -71,10 +71,11 @@ export interface IOrder extends Document {
   };
   status: OrderStatus;
   paymentStatus: 'pending' | 'paid' | 'failed';
-  fulfilmentStatus?: 'unpaid_reservation' | 'paid' | 'packed' | 'ready' | 'collected' | 'delivered' | 'cancelled';
+  fulfilmentStatus?: 'payment_setup_required' | 'unpaid_reservation' | 'paid' | 'packed' | 'ready' | 'collected' | 'delivered' | 'cancelled';
+  purchaseRequestStatus?: 'waiting_for_payment_setup' | 'ready_to_pay';
   settlementStatus?: 'not_applicable' | 'pending' | 'settled' | 'failed' | 'review';
   refundStatus?: 'none' | 'pending' | 'partial' | 'refunded' | 'disputed';
-  paymentMethod: 'card' | 'transfer' | 'wallet' | 'reservation';
+  paymentMethod: 'card' | 'transfer' | 'wallet' | 'reservation' | 'request';
   pickupReservationStatus?: 'reserved' | 'collected' | 'cancelled' | 'expired';
   pickupReservationExpiresAt?: Date;
   pickupPaymentAudit?: Array<{ actor: mongoose.Types.ObjectId; method: 'cash' | 'pos' | 'other'; amountKobo: number; recordedAt: Date; note?: string }>;
@@ -216,10 +217,11 @@ const OrderSchema: Schema = new Schema(
       enum: ['pending', 'paid', 'failed'],
       default: 'pending',
     },
-    fulfilmentStatus: { type: String, enum: ['unpaid_reservation', 'paid', 'packed', 'ready', 'collected', 'delivered', 'cancelled'], index: true },
+    fulfilmentStatus: { type: String, enum: ['payment_setup_required', 'unpaid_reservation', 'paid', 'packed', 'ready', 'collected', 'delivered', 'cancelled'], index: true },
+    purchaseRequestStatus: { type: String, enum: ['waiting_for_payment_setup', 'ready_to_pay'], index: true },
     settlementStatus: { type: String, enum: ['not_applicable', 'pending', 'settled', 'failed', 'review'], default: 'not_applicable', index: true },
     refundStatus: { type: String, enum: ['none', 'pending', 'partial', 'refunded', 'disputed'], default: 'none', index: true },
-    paymentMethod: { type: String, enum: ['card', 'transfer', 'wallet', 'reservation'], required: true },
+    paymentMethod: { type: String, enum: ['card', 'transfer', 'wallet', 'reservation', 'request'], required: true },
     pickupReservationStatus: { type: String, enum: ['reserved', 'collected', 'cancelled', 'expired'] },
     pickupReservationExpiresAt: { type: Date, index: true },
     pickupPaymentAudit: [{

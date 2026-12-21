@@ -29,6 +29,14 @@ type FetchLike = typeof fetch;
 const apiUrl = 'https://api.flutterwave.com/v3';
 const secret = () => (process.env.FLUTTERWAVE_SECRET_KEY || '').trim();
 
+export interface FlutterwaveBank { code: string; name: string }
+export interface FlutterwaveResolvedAccount { accountNumber: string; accountName: string }
+export interface FlutterwaveSubaccount { id: string; bankName: string; fullName: string }
+
+export function isFlutterwaveMerchantSetupEnabled(): boolean {
+  return process.env.FLUTTERWAVE_MERCHANT_SETUP_ENABLED === 'true' && Boolean(secret());
+}
+
 export function isFlutterwaveCheckoutEnabled(): boolean {
   return (
     process.env.PUBLIC_CHECKOUT_ENABLED === 'true' &&
@@ -51,6 +59,87 @@ async function requestJson(url: string, init: RequestInit, fetcher: FetchLike) {
   const response = await fetcher(url, init);
   if (!response.ok) throw new Error(`Flutterwave request failed (${response.status})`);
   return (await response.json()) as Record<string, any>;
+}
+
+function requireMerchantSetup() {
+  if (!isFlutterwaveMerchantSetupEnabled()) throw new Error('Flutterwave merchant setup is disabled');
+}
+
+export async function listFlutterwaveBanks(fetcher: FetchLike = fetch): Promise<FlutterwaveBank[]> {
+  requireMerchantSetup();
+  const result = await requestJson(`${apiUrl}/banks/NG?include_provider_type=1`, {
+    method: 'GET', headers: { Authorization: `Bearer ${secret()}` },
+  }, fetcher);
+  if (result.status !== 'success' || !Array.isArray(result.data)) throw new Error('Flutterwave bank list is unavailable');
+  return result.data
+    .filter((bank: any) => typeof bank?.code === 'string' && typeof bank?.name === 'string')
+    .map((bank: any) => ({ code: bank.code, name: bank.name }));
+}
+
+export async function resolveFlutterwaveBankAccount(
+  accountBank: string,
+  accountNumber: string,
+  fetcher: FetchLike = fetch
+): Promise<FlutterwaveResolvedAccount> {
+  requireMerchantSetup();
+  if (!/^\d{10}$/.test(accountNumber) || !/^[A-Za-z0-9_-]{2,10}$/.test(accountBank)) {
+    throw new Error('A valid Nigerian bank and 10 digit account number are required');
+  }
+  const result = await requestJson(`${apiUrl}/accounts/resolve`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${secret()}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ account_number: accountNumber, account_bank: accountBank }),
+  }, fetcher);
+  const accountName = String(result?.data?.account_name || '').trim();
+  if (result.status !== 'success' || !accountName) throw new Error('Flutterwave could not resolve this account');
+  return { accountNumber, accountName };
+}
+
+export async function findFlutterwaveSubaccount(
+  accountBank: string,
+  accountNumber: string,
+  businessName: string,
+  fetcher: FetchLike = fetch
+): Promise<FlutterwaveSubaccount | null> {
+  requireMerchantSetup();
+  const params = new URLSearchParams({ account_bank: accountBank, account_number: accountNumber });
+  const result = await requestJson(`${apiUrl}/subaccounts?${params}`, {
+    method: 'GET', headers: { Authorization: `Bearer ${secret()}` },
+  }, fetcher);
+  const row = Array.isArray(result?.data)
+    ? result.data.find((item: any) => String(item?.account_number) === accountNumber &&
+      String(item?.account_bank) === accountBank &&
+      String(item?.business_name || item?.full_name).trim().toLowerCase() === businessName.trim().toLowerCase())
+    : null;
+  if (!row) return null;
+  const id = String(row.subaccount_id || '');
+  if (!id) throw new Error('Existing Flutterwave subaccount has no split ID');
+  return { id, bankName: String(row.bank_name || ''), fullName: String(row.full_name || row.business_name || '') };
+}
+
+export async function createFlutterwaveSubaccount(input: {
+  accountBank: string; accountNumber: string; businessName: string; businessEmail: string; businessMobile: string;
+}, fetcher: FetchLike = fetch): Promise<FlutterwaveSubaccount> {
+  requireMerchantSetup();
+  const result = await requestJson(`${apiUrl}/subaccounts`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${secret()}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      account_bank: input.accountBank,
+      account_number: input.accountNumber,
+      business_name: input.businessName,
+      business_email: input.businessEmail,
+      business_mobile: input.businessMobile,
+      country: 'NG',
+      // Each checkout overrides this with the reviewed URA fee for that order.
+      split_type: 'percentage',
+      split_value: 1,
+    }),
+  }, fetcher);
+  const row = result?.data;
+  const id = String(row?.subaccount_id || '');
+  if (result.status !== 'success' || !id) throw new Error('Flutterwave did not create a merchant subaccount');
+  return { id, bankName: String(row.bank_name || ''), fullName: String(row.full_name || input.businessName) };
 }
 
 export async function createFlutterwaveCheckout(

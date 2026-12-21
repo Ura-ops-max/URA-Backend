@@ -68,13 +68,17 @@ export interface IBusiness extends Document {
   checkout?: {
     pickupReservationEnabled?: boolean;
     flutterwave?: {
-      status?: 'setup_required' | 'under_review' | 'active' | 'action_needed' | 'suspended';
+      status?: 'setup_required' | 'setup_in_progress' | 'under_review' | 'active' | 'action_needed' | 'suspended';
       subaccountId?: string;
+      bankCode?: string;
+      bankName?: string;
+      accountNumberLast4?: string;
       legalMerchantId?: Types.ObjectId;
       splitChargeType?: 'flat' | 'flat_subaccount' | 'percentage';
       splitChargeKobo?: number;
       approvedAt?: Date;
       termsVersion?: string;
+      approvedBy?: Types.ObjectId;
     };
     nuvion?: {
       status?: 'setup_required' | 'under_review' | 'active' | 'action_needed' | 'suspended';
@@ -158,13 +162,17 @@ const businessSchema = new Schema<IBusiness>(
     checkout: {
       pickupReservationEnabled: { type: Boolean, default: false },
       flutterwave: {
-        status: { type: String, enum: ['setup_required', 'under_review', 'active', 'action_needed', 'suspended'], default: 'setup_required' },
+        status: { type: String, enum: ['setup_required', 'setup_in_progress', 'under_review', 'active', 'action_needed', 'suspended'], default: 'setup_required' },
         subaccountId: { type: String, select: false },
+        bankCode: { type: String, select: false },
+        bankName: { type: String },
+        accountNumberLast4: { type: String },
         legalMerchantId: { type: Schema.Types.ObjectId, ref: 'LegalMerchant' },
         splitChargeType: { type: String, enum: ['flat', 'flat_subaccount', 'percentage'] },
         splitChargeKobo: { type: Number, min: 0 },
         approvedAt: Date,
         termsVersion: String,
+        approvedBy: { type: Schema.Types.ObjectId, ref: 'User', select: false },
       },
       nuvion: {
         status: { type: String, enum: ['setup_required', 'under_review', 'active', 'action_needed', 'suspended'], default: 'setup_required' },

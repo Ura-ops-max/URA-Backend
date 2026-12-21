@@ -1,4 +1,6 @@
+import crypto from 'crypto';
 import Order from '@/models/order-model';
+import { ProviderEvent } from '@/models/provider-event-model';
 import { INuvionJob, NuvionJob } from '@/models/nuvion-job-model';
 import { NuvionError, fromMinorUnits, getTransfer } from '@/services/nuvion.service';
 import {
@@ -61,10 +63,23 @@ export async function runWebhook(job: INuvionJob): Promise<void> {
     // Confirm state directly with Nuvion per webhook best practices.
     const verified = await getTransfer(transferId);
     const amountNaira = fromMinorUnits(verified.amount);
-    const order = await findOrderForInflow(accountId, transferId, amountNaira);
+    const providerOrderId = typeof verified.meta?.orderId === 'string' ? verified.meta.orderId : undefined;
+    const order = await findOrderForInflow(accountId, transferId, amountNaira, providerOrderId);
     if (!order) {
-      // Could be a direct wallet top-up into a user's personal Nuvion account.
-      throw new Skip(`no matching pending order for account ${accountId} amount ${amountNaira}`);
+      // Keep the verified credit visible for review. Never pick a public order
+      // by amount or timestamp when a merchant account is reused by shoppers.
+      const baseUrl = process.env.NUVION_BASE_URL || (process.env.NODE_ENV === 'production' ? 'https://api.nuvion.co' : 'https://api.nuvion.dev');
+      const environment = new URL(baseUrl).hostname === 'api.nuvion.co' ? 'production' : 'sandbox';
+      await ProviderEvent.updateOne(
+        { provider: 'nuvion', environment, financialTransactionId: transferId },
+        { $setOnInsert: {
+          provider: 'nuvion', environment, financialTransactionId: transferId,
+          providerReference: verified.unique_reference, providerEntityId: verified.entity_id, eventType: 'inflows.completed', state: 'review',
+          payloadDigest: crypto.createHash('sha256').update(`${transferId}:${accountId}:${verified.amount}:${verified.currency}`).digest('hex'),
+        } },
+        { upsert: true }
+      );
+      throw new Skip(`verified Nuvion inflow ${transferId} has no safe order reference; queued for review`);
     }
 
     await applyInflowToOrder(order, verified);

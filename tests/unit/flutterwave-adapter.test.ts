@@ -1,14 +1,19 @@
 import {
   createFlutterwaveCheckout,
+  createFlutterwaveSubaccount,
+  findFlutterwaveSubaccount,
   isFlutterwaveCheckoutEnabled,
+  isFlutterwaveMerchantSetupEnabled,
   isFlutterwaveStoreRouteEnabled,
+  listFlutterwaveBanks,
+  resolveFlutterwaveBankAccount,
   verifyFlutterwaveTransaction,
 } from '@/services/flutterwave.service';
 
 const original = { ...process.env };
 
 afterEach(() => {
-  for (const key of ['PUBLIC_CHECKOUT_ENABLED', 'PUBLIC_FLUTTERWAVE_ENABLED', 'FLUTTERWAVE_SETTLEMENT_APPROVED', 'FLUTTERWAVE_SECRET_KEY', 'FLUTTERWAVE_ACCOUNT_ID', 'FRONTEND_URL']) {
+  for (const key of ['PUBLIC_CHECKOUT_ENABLED', 'PUBLIC_FLUTTERWAVE_ENABLED', 'FLUTTERWAVE_SETTLEMENT_APPROVED', 'FLUTTERWAVE_SECRET_KEY', 'FLUTTERWAVE_ACCOUNT_ID', 'FLUTTERWAVE_MERCHANT_SETUP_ENABLED', 'FRONTEND_URL']) {
     if (original[key] === undefined) delete process.env[key];
     else process.env[key] = original[key];
   }
@@ -24,12 +29,27 @@ const enableFixture = () => {
 };
 
 describe('Flutterwave Standard v3 adapter', () => {
+  const enableMerchantSetupFixture = () => {
+    process.env.FLUTTERWAVE_MERCHANT_SETUP_ENABLED = 'true';
+    process.env.FLUTTERWAVE_SECRET_KEY = 'sandbox-fixture-secret';
+  };
+
   it('stays disabled unless settlement approval and sandbox configuration are explicit', () => {
     delete process.env.PUBLIC_CHECKOUT_ENABLED;
     delete process.env.PUBLIC_FLUTTERWAVE_ENABLED;
     delete process.env.FLUTTERWAVE_SETTLEMENT_APPROVED;
     delete process.env.FLUTTERWAVE_SECRET_KEY;
     expect(isFlutterwaveCheckoutEnabled()).toBe(false);
+  });
+
+  it('keeps merchant bank setup off unless the separate setup switch and secret exist', () => {
+    delete process.env.FLUTTERWAVE_MERCHANT_SETUP_ENABLED;
+    process.env.FLUTTERWAVE_SECRET_KEY = 'sandbox-fixture-secret';
+    expect(isFlutterwaveMerchantSetupEnabled()).toBe(false);
+    process.env.FLUTTERWAVE_MERCHANT_SETUP_ENABLED = 'true';
+    expect(isFlutterwaveMerchantSetupEnabled()).toBe(true);
+    delete process.env.FLUTTERWAVE_SECRET_KEY;
+    expect(isFlutterwaveMerchantSetupEnabled()).toBe(false);
   });
 
   it('creates a hosted card checkout with an NGN amount converted from integer kobo', async () => {
@@ -71,5 +91,39 @@ describe('Flutterwave Standard v3 adapter', () => {
       .resolves.toMatchObject({ result: 'confirmed', transactionId: '731', amountKobo: 1150000 });
     await expect(verifyFlutterwaveTransaction({ transactionId: '731', txRef: 'URA-attempt-1', expectedAmountKobo: 1150001, currency: 'NGN', expectedAccountId: 'merchant-test' }, fetcher))
       .resolves.toEqual({ result: 'review', reason: 'amount_mismatch' });
+  });
+
+  it('lists Nigerian banks and resolves an account using server credentials', async () => {
+    enableMerchantSetupFixture();
+    const calls: { url: string; init?: RequestInit }[] = [];
+    const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), ...(init ? { init } : {}) });
+      if (String(url).includes('/banks/NG')) {
+        return new Response(JSON.stringify({ status: 'success', data: [{ code: '044', name: 'Access Bank' }, { code: 44, name: 'ignored' }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ status: 'success', data: { account_number: '0123456789', account_name: 'Test Seller' } }), { status: 200 });
+    }) as typeof fetch;
+
+    await expect(listFlutterwaveBanks(fetcher)).resolves.toEqual([{ code: '044', name: 'Access Bank' }]);
+    await expect(resolveFlutterwaveBankAccount('044', '0123456789', fetcher)).resolves.toEqual({ accountNumber: '0123456789', accountName: 'Test Seller' });
+    expect(calls[1].url).toBe('https://api.flutterwave.com/v3/accounts/resolve');
+    expect(JSON.parse(String(calls[1].init?.body))).toEqual({ account_number: '0123456789', account_bank: '044' });
+    expect((calls[1].init?.headers as Record<string, string>).Authorization).toBe('Bearer sandbox-fixture-secret');
+  });
+
+  it('reuses a matching subaccount or creates one with seller receiving the full default split', async () => {
+    enableMerchantSetupFixture();
+    let createBody: any;
+    const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).includes('/subaccounts?')) {
+        return new Response(JSON.stringify({ status: 'success', data: [{ account_number: '0123456789', account_bank: '044', business_name: 'Test Store', subaccount_id: 'RS-existing', bank_name: 'Access Bank' }] }), { status: 200 });
+      }
+      createBody = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ status: 'success', data: { subaccount_id: 'RS-created', bank_name: 'Access Bank', full_name: 'Test Store' } }), { status: 200 });
+    }) as typeof fetch;
+
+    await expect(findFlutterwaveSubaccount('044', '0123456789', 'Test Store', fetcher)).resolves.toEqual({ id: 'RS-existing', bankName: 'Access Bank', fullName: 'Test Store' });
+    await expect(createFlutterwaveSubaccount({ accountBank: '044', accountNumber: '0123456789', businessName: 'Test Store', businessEmail: 'store@example.test', businessMobile: '08000000000' }, fetcher)).resolves.toMatchObject({ id: 'RS-created' });
+    expect(createBody).toMatchObject({ account_bank: '044', account_number: '0123456789', country: 'NG', split_type: 'percentage', split_value: 1 });
   });
 });

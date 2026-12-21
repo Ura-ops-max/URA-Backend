@@ -20,6 +20,9 @@ const enabled = () =>
   process.env.PUBLIC_CHECKOUT_RELEASE_ENABLED === 'true' &&
   process.env.PUBLIC_CHECKOUT_ENABLED === 'true' &&
   (process.env.GUEST_ORDER_ACCESS_SECRET || '').trim().length >= 32;
+const purchaseRequestsEnabled = () =>
+  process.env.PUBLIC_PURCHASE_REQUESTS_ENABLED !== 'false' &&
+  (process.env.GUEST_ORDER_ACCESS_SECRET || '').trim().length >= 32;
 const cents = (amount: number) => Math.round(amount * 100);
 
 export async function publicCheckoutCapabilities(req: Request, res: Response) {
@@ -29,6 +32,7 @@ export async function publicCheckoutCapabilities(req: Request, res: Response) {
   const checkoutEnabled = enabled();
   const card = checkoutEnabled && isFlutterwaveStoreRouteEnabled(business as any);
   const pickupReservation = checkoutEnabled && Boolean(business.checkout?.pickupReservationEnabled);
+  const purchaseRequest = purchaseRequestsEnabled() && !card && !pickupReservation;
   return res.status(200).json({
     success: true,
     methods: {
@@ -36,6 +40,7 @@ export async function publicCheckoutCapabilities(req: Request, res: Response) {
       card,
       pickupReservation,
       canCheckout: card || pickupReservation,
+      purchaseRequest,
     },
   });
 }
@@ -44,7 +49,7 @@ const unavailable = (res: Response) =>
   res.status(404).json({ success: false, code: 'PUBLIC_CHECKOUT_DISABLED' });
 
 export async function createPublicOrder(req: Request, res: Response) {
-  if (!enabled()) return unavailable(res);
+  if (!enabled() && !purchaseRequestsEnabled()) return unavailable(res);
   try {
     const idempotencyKey = String(req.header('idempotency-key') || '').trim();
     if (!/^[A-Za-z0-9_-]{16,128}$/.test(idempotencyKey)) {
@@ -72,7 +77,8 @@ export async function createPublicOrder(req: Request, res: Response) {
         order: { id: String(existing._id), orderNumber: existing.orderNumber, totalKobo: cents(existing.totalAmount), currency: 'NGN', itemsTotalKobo: cents(existing.itemsTotal ?? 0), deliveryKobo: cents(existing.deliveryFeeCharged ?? existing.deliveryFee ?? 0), platformFeeKobo: cents(existing.platformFee ?? 0), deliveryMethod: existing.deliveryMethod, ...(existing.paymentMethod === 'reservation' ? { pickupReservationExpiresAt: existing.pickupReservationExpiresAt?.toISOString(), pickupReservationStatus: existing.pickupReservationStatus } : {}) },
         accessCredential: credential,
         accessExpiresAt: existing.guestAccessExpiresAt?.toISOString(),
-        checkoutType: existing.paymentMethod === 'reservation' ? 'pickup_reservation' : 'online_payment',
+        checkoutType: existing.paymentMethod === 'request' ? 'purchase_request' : existing.paymentMethod === 'reservation' ? 'pickup_reservation' : 'online_payment',
+        ...(existing.paymentMethod === 'request' ? { purchaseRequestStatus: existing.purchaseRequestStatus || 'waiting_for_payment_setup' } : {}),
         paymentStatus: existing.paymentStatus,
       });
     }
@@ -92,15 +98,17 @@ export async function createPublicOrder(req: Request, res: Response) {
       .lean();
     if (!business) return res.status(404).json({ success: false, message: 'Store not found.' });
     const cardAvailable = enabled() && isFlutterwaveStoreRouteEnabled(business as any);
-    const pickupReservation = Boolean(business.checkout?.pickupReservationEnabled);
-    const reservationOnly = !cardAvailable && !pickupReservation ? false : !cardAvailable;
-    if (!cardAvailable && (!pickupReservation || deliveryMethod !== 'pickup')) {
+    const pickupReservation = enabled() && Boolean(business.checkout?.pickupReservationEnabled);
+    const purchaseRequestOnly = !cardAvailable && !pickupReservation;
+    const reservationOnly = !cardAvailable && pickupReservation;
+    if (purchaseRequestOnly && !purchaseRequestsEnabled()) {
+      return res.status(503).json({ success: false, code: 'NO_CHECKOUT_ROUTE', message: 'Online payment is currently unavailable at this store.' });
+    }
+    if (reservationOnly && deliveryMethod !== 'pickup') {
       return res.status(503).json({
         success: false,
         code: 'NO_CHECKOUT_ROUTE',
-        message: pickupReservation
-          ? 'This store only accepts reservations for pickup.'
-          : 'Online payment is currently unavailable at this store.',
+        message: 'This store only accepts reservations for pickup.',
       });
     }
     const quantities = new Map<string, number>();
@@ -174,11 +182,12 @@ export async function createPublicOrder(req: Request, res: Response) {
       deliveryMethod,
       ...(deliveryProvider ? { deliveryProvider } : {}),
       shippingAddress: address,
-      paymentMethod: reservationOnly ? 'reservation' : 'card',
+      paymentMethod: purchaseRequestOnly ? 'request' : reservationOnly ? 'reservation' : 'card',
       paymentType: 'normal',
       status: 'pending',
       paymentStatus: 'pending',
-      settlementStatus: reservationOnly ? 'not_applicable' : 'pending',
+      settlementStatus: reservationOnly || purchaseRequestOnly ? 'not_applicable' : 'pending',
+      ...(purchaseRequestOnly ? { fulfilmentStatus: 'payment_setup_required' as const, purchaseRequestStatus: 'waiting_for_payment_setup' as const } : {}),
       ...(reservationOnly ? { fulfilmentStatus: 'unpaid_reservation' as const } : {}),
       guest: {
         phone,
@@ -194,16 +203,17 @@ export async function createPublicOrder(req: Request, res: Response) {
       } : {}),
     });
 
-    await holdItems(orderItems);
-    order.stockReserved = true;
-    order.reservedUntil = reservationOnly && order.pickupReservationExpiresAt
-      ? order.pickupReservationExpiresAt
-      : holdExpiry();
+    if (!purchaseRequestOnly) {
+      await holdItems(orderItems);
+      order.stockReserved = true;
+      order.reservedUntil = reservationOnly && order.pickupReservationExpiresAt
+        ? order.pickupReservationExpiresAt
+        : holdExpiry();
+    }
     try {
       await order.save();
     } catch (error) {
-      const { releaseItems } = await import('@/services/stock-hold.service');
-      await releaseItems(orderItems).catch(() => undefined);
+      if (!purchaseRequestOnly) await releaseItems(orderItems).catch(() => undefined);
       if ((error as any)?.code === 11000) {
         const duplicate = await Order.findOne({ guestCheckoutIdempotencyKey: idempotencyKey });
         const credential = duplicate ? guestOrderCredential(duplicate) : null;
@@ -213,7 +223,8 @@ export async function createPublicOrder(req: Request, res: Response) {
             order: { id: String(duplicate._id), orderNumber: duplicate.orderNumber, totalKobo: cents(duplicate.totalAmount), currency: 'NGN', itemsTotalKobo: cents(duplicate.itemsTotal ?? 0), deliveryKobo: cents(duplicate.deliveryFeeCharged ?? duplicate.deliveryFee ?? 0), platformFeeKobo: cents(duplicate.platformFee ?? 0), deliveryMethod: duplicate.deliveryMethod },
             accessCredential: credential,
             accessExpiresAt: duplicate.guestAccessExpiresAt?.toISOString(),
-            checkoutType: duplicate.paymentMethod === 'reservation' ? 'pickup_reservation' : 'online_payment',
+            checkoutType: duplicate.paymentMethod === 'request' ? 'purchase_request' : duplicate.paymentMethod === 'reservation' ? 'pickup_reservation' : 'online_payment',
+            ...(duplicate.paymentMethod === 'request' ? { purchaseRequestStatus: duplicate.purchaseRequestStatus || 'waiting_for_payment_setup' } : {}),
             paymentStatus: duplicate.paymentStatus,
           });
         }
@@ -222,12 +233,14 @@ export async function createPublicOrder(req: Request, res: Response) {
     }
 
     if (reservationOnly) notifyOrderEvent(order, 'RESERVED').catch(() => {});
+    if (purchaseRequestOnly) notifyOrderEvent(order, 'PURCHASE_REQUESTED').catch(() => {});
     return res.status(201).json({
       success: true,
       order: { id: String(order._id), orderNumber: order.orderNumber, totalKobo: cents(order.totalAmount), currency: 'NGN', itemsTotalKobo: cents(order.itemsTotal ?? 0), deliveryKobo: cents(order.deliveryFeeCharged ?? order.deliveryFee ?? 0), platformFeeKobo: cents(order.platformFee ?? 0), deliveryMethod: order.deliveryMethod, ...(reservationOnly ? { pickupReservationExpiresAt: order.pickupReservationExpiresAt?.toISOString(), pickupReservationStatus: order.pickupReservationStatus } : {}) },
       accessCredential: access.credential,
       accessExpiresAt: access.expiresAt.toISOString(),
-      checkoutType: reservationOnly ? 'pickup_reservation' : 'online_payment',
+      checkoutType: purchaseRequestOnly ? 'purchase_request' : reservationOnly ? 'pickup_reservation' : 'online_payment',
+      ...(purchaseRequestOnly ? { purchaseRequestStatus: 'waiting_for_payment_setup' } : {}),
       paymentStatus: 'pending',
     });
   } catch (error: any) {
@@ -254,7 +267,7 @@ export async function cancelPublicReservation(req: Request, res: Response) {
 }
 
 export async function publicOrderStatus(req: Request, res: Response) {
-  if (!enabled()) return unavailable(res);
+  if (!enabled() && !purchaseRequestsEnabled()) return unavailable(res);
   const credential = String(req.header('x-ura-order-access') || '');
   let order = await getGuestOrderWithAccess(String(req.params.id), credential);
   if (!order) return res.status(404).json({ success: false, message: 'Order not found.' });
@@ -264,7 +277,7 @@ export async function publicOrderStatus(req: Request, res: Response) {
     await applyFlutterwavePayment(String(order._id), txRef, transactionId);
     order = (await getGuestOrderWithAccess(String(req.params.id), credential)) || order;
   }
-  const business = await Business.findById(order.business).select('businessName slug').lean();
+  const business = await Business.findById(order.business).select('businessName slug checkout.pickupReservationEnabled checkout.flutterwave.status checkout.flutterwave.approvedAt checkout.flutterwave.termsVersion +checkout.flutterwave.subaccountId').lean();
   const latestCardAttempt = [...(order.paymentAttempts || [])]
     .reverse()
     .find(attempt => attempt.provider === 'flutterwave');
@@ -288,7 +301,8 @@ export async function publicOrderStatus(req: Request, res: Response) {
       platformFeeKobo: cents(order.platformFee ?? 0),
       items: order.items.map(item => ({ name: item.name, quantity: item.quantity, priceKobo: cents(item.price) })),
       deliveryMethod: order.deliveryMethod,
-      checkoutType: order.paymentMethod === 'reservation' ? 'pickup_reservation' : 'online_payment',
+      checkoutType: order.paymentMethod === 'request' ? 'purchase_request' : order.paymentMethod === 'reservation' ? 'pickup_reservation' : 'online_payment',
+      ...(order.paymentMethod === 'request' ? { purchaseRequestStatus: isFlutterwaveStoreRouteEnabled(business as any) || (enabled() && Boolean(business?.checkout?.pickupReservationEnabled)) ? 'ready_to_pay' : (order.purchaseRequestStatus || 'waiting_for_payment_setup') } : {}),
       pickupReservationStatus: order.pickupReservationStatus || null,
       pickupReservationExpiresAt: order.pickupReservationExpiresAt?.toISOString() || null,
     },
@@ -364,6 +378,21 @@ export async function createPublicPaymentAttempt(req: Request, res: Response) {
       return res.status(200).json({ success: true, attempt: { reference: duplicate.reference, status: duplicate.status, checkoutUrl: duplicate.checkoutUrl || null } });
     }
     return res.status(409).json({ success: false, code: 'PAYMENT_ATTEMPT_ACTIVE', message: 'A payment attempt is still active. Check its status before retrying.' });
+  }
+
+  // A purchase request doesn't hold stock. Reserve it only once a confirmed
+  // payment route exists and immediately before the provider attempt begins.
+  if (order.paymentMethod === 'request' && !order.stockReserved) {
+    try {
+      await holdItems(order.items);
+      await Order.updateOne(
+        { _id: order._id, paymentStatus: 'pending', 'paymentAttempts.reference': txRef },
+        { $set: { stockReserved: true, reservedUntil: holdExpiry(), fulfilmentStatus: 'payment_setup_required' } }
+      );
+    } catch {
+      await Order.updateOne({ _id: order._id, 'paymentAttempts.reference': txRef }, { $set: { 'paymentAttempts.$.status': 'failed' } });
+      return res.status(409).json({ success: false, code: 'STOCK_UNAVAILABLE', message: 'The requested items are no longer available. Please contact the store.' });
+    }
   }
 
   try {

@@ -20,9 +20,12 @@ Keep these values off or empty:
 ```env
 PUBLIC_CHECKOUT_RELEASE_ENABLED=false
 PUBLIC_CHECKOUT_ENABLED=false
+PUBLIC_PURCHASE_REQUESTS_ENABLED=true
 PUBLIC_NUVION_BANK_TRANSFER_ENABLED=false
 PUBLIC_FLUTTERWAVE_ENABLED=false
 FLUTTERWAVE_SETTLEMENT_APPROVED=false
+FLUTTERWAVE_MERCHANT_SETUP_ENABLED=false
+FLUTTERWAVE_SPLIT_TERMS_VERSION=
 FLUTTERWAVE_ENVIRONMENT=sandbox
 GUEST_ORDER_ACCESS_SECRET=
 FLUTTERWAVE_SECRET_KEY=
@@ -30,7 +33,9 @@ FLUTTERWAVE_WEBHOOK_SECRET_HASH=
 FLUTTERWAVE_ACCOUNT_ID=
 ```
 
-Flutterwave checkout also requires an explicitly reviewed per-store subaccount ID and split terms marker. Checkout sends a `flat_subaccount` fee rule using server-priced delivery and platform fee values. Each seller's marketplace eligibility, bank-account control, settlement destination, chargebacks, fee responsibility and reconciliation must be confirmed before activating a store route. No such merchant subaccount is populated by this change. Nuvion bank transfer remains disabled because commercial NGN inflow capability and reference fidelity have not been verified. No provider account is created by guest checkout. New account registration creates one inactive internal NGN wallet profile only; existing provider mappings remain untouched.
+Flutterwave bank setup requires `FLUTTERWAVE_MERCHANT_SETUP_ENABLED=true` and a sandbox secret in staging. The owner can resolve and submit bank details; the full account number is sent to Flutterwave and is not stored by URA. Successful subaccount creation remains `under_review`; an administrator can activate it only after the global settlement approval and terms version are configured. Checkout sends a `flat_subaccount` fee rule using server-priced delivery and platform fee values. Each seller's marketplace eligibility, bank-account control, settlement destination, chargebacks, fee responsibility and reconciliation must be confirmed before activation. Nuvion bank transfer remains disabled because commercial NGN inflow capability and reference fidelity have not been verified. Guest checkout does not provision Nuvion accounts. New registration creates one inactive internal wallet profile; existing provider mappings remain untouched.
+
+When neither a payment route nor pickup reservation is available, public checkout can create a purchase request without reserving stock or taking money. The seller receives the existing URA in-app, push and email notification. The customer can contact the store through WhatsApp when the store publishes a WhatsApp number. Set `PUBLIC_PURCHASE_REQUESTS_ENABLED=false` to disable these requests. A request becomes payable only after a payment route is enabled and the customer refreshes availability.
 
 `src/scripts/checkout-readiness-report.ts` is a read-only owner/store/legacy unsettled-order inventory. `src/scripts/backfill-wallet-profiles.ts` is resumable and dry-run by default; use `--apply` only on an authorised target after review. Neither script contacts providers.
 
@@ -39,7 +44,7 @@ Flutterwave checkout also requires an explicitly reviewed per-store subaccount I
 1. Run `bun run src/scripts/checkout-readiness-report.ts` against an authorised read-only database and reconcile unsettled Payluk orders, balances, refunds and disputes against authorised statements. If exports are unavailable, leave items unresolved and request records.
 2. Confirm each Flutterwave legal recipient, bank-account control, marketplace eligibility, split contract, fee bearer, settlement timing, reversals, refunds and chargeback responsibility. Only then manually set a reviewed store subaccount route.
 3. Validate Nuvion legal recipient eligibility for commercial NGN inflows and test reference/narration preservation in sandbox. Do not enable transfers based on amount matching.
-4. Build secure provider-hosted onboarding, beneficial-owner verification, bank resolution, audited destination changes and provider status sync. Those flows are not exposed by these staging APIs.
+4. Complete provider eligibility and bank ownership review. Flutterwave split subaccounts place merchant vetting responsibility on URA; account-name resolution alone does not prove ownership. Add an audited destination-change flow before allowing replacement of an active bank account.
 5. Add integration coverage for duplicate attempts, chargeback/refund, excess second payments, guest isolation, merchant isolation, webhook retries, pickup expiry and rollback with in-flight payments.
 6. Reconcile verified provider transactions and split settlements daily; review every unmatched or over/underpaid inflow.
 
