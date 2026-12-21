@@ -1,0 +1,48 @@
+# Public checkout and payment routing staging status
+
+The guest order API, unpaid pickup reservation flow, and Flutterwave v3 split adapter are staged behind server-side gates. They are not a live checkout rollout. Existing authenticated order routes and legacy Payluk order mappings remain in place.
+
+## Routes
+
+- `POST /api/v1/public/stores/:slug/orders` prices product IDs and quantities from the database, prices delivery on the server, reserves stock, and returns an order-scoped credential once.
+- `GET /api/v1/public/stores/:slug/checkout-capabilities` returns only available per-store routes.
+- `GET /api/v1/public/orders/:id/status` requires that credential in `x-ura-order-access`. Credentials expire after seven days and are stored as SHA-256 digests.
+- `POST /api/v1/public/orders/:id/payment-attempts` persists a fresh Flutterwave reference before requesting hosted checkout. Reusing an idempotency key returns the same attempt; another pending attempt blocks a new one.
+- `POST /api/v1/public/orders/:id/cancel-reservation` cancels only an unpaid pickup reservation authorized by its guest credential and releases reserved stock.
+- `GET /api/v1/merchant/payment-setup` returns route statuses for the signed-in user's stores. `PUT /api/v1/merchant/stores/:businessId/pickup-reservations` controls pickup availability for the store owner.
+- `POST /api/v1/merchant/orders/:orderId/pickup-collection` lets the owner or active store order staff record the exact in-store payment. The record is audited separately from online payments.
+- `POST /api/v1/webhooks/flutterwave` checks `verif-hash`, persists a durable queue job before acknowledging, then the worker verifies the transaction server-side.
+
+## Production switches
+
+Keep these values off or empty:
+
+```env
+PUBLIC_CHECKOUT_RELEASE_ENABLED=false
+PUBLIC_CHECKOUT_ENABLED=false
+PUBLIC_NUVION_BANK_TRANSFER_ENABLED=false
+PUBLIC_FLUTTERWAVE_ENABLED=false
+FLUTTERWAVE_SETTLEMENT_APPROVED=false
+FLUTTERWAVE_ENVIRONMENT=sandbox
+GUEST_ORDER_ACCESS_SECRET=
+FLUTTERWAVE_SECRET_KEY=
+FLUTTERWAVE_WEBHOOK_SECRET_HASH=
+FLUTTERWAVE_ACCOUNT_ID=
+```
+
+Flutterwave checkout also requires an explicitly reviewed per-store subaccount ID and split terms marker. Checkout sends a `flat_subaccount` fee rule using server-priced delivery and platform fee values. Each seller's marketplace eligibility, bank-account control, settlement destination, chargebacks, fee responsibility and reconciliation must be confirmed before activating a store route. No such merchant subaccount is populated by this change. Nuvion bank transfer remains disabled because commercial NGN inflow capability and reference fidelity have not been verified. No provider account is created by guest checkout. New account registration creates one inactive internal NGN wallet profile only; existing provider mappings remain untouched.
+
+`src/scripts/checkout-readiness-report.ts` is a read-only owner/store/legacy unsettled-order inventory. `src/scripts/backfill-wallet-profiles.ts` is resumable and dry-run by default; use `--apply` only on an authorised target after review. Neither script contacts providers.
+
+## Before a pilot
+
+1. Run `bun run src/scripts/checkout-readiness-report.ts` against an authorised read-only database and reconcile unsettled Payluk orders, balances, refunds and disputes against authorised statements. If exports are unavailable, leave items unresolved and request records.
+2. Confirm each Flutterwave legal recipient, bank-account control, marketplace eligibility, split contract, fee bearer, settlement timing, reversals, refunds and chargeback responsibility. Only then manually set a reviewed store subaccount route.
+3. Validate Nuvion legal recipient eligibility for commercial NGN inflows and test reference/narration preservation in sandbox. Do not enable transfers based on amount matching.
+4. Build secure provider-hosted onboarding, beneficial-owner verification, bank resolution, audited destination changes and provider status sync. Those flows are not exposed by these staging APIs.
+5. Add integration coverage for duplicate attempts, chargeback/refund, excess second payments, guest isolation, merchant isolation, webhook retries, pickup expiry and rollback with in-flight payments.
+6. Reconcile verified provider transactions and split settlements daily; review every unmatched or over/underpaid inflow.
+
+## Rollback
+
+Set `PUBLIC_CHECKOUT_ENABLED=false` and `PUBLIC_FLUTTERWAVE_ENABLED=false` to stop new guest orders and card attempts. Keep the Flutterwave webhook endpoint and worker running while any attempt is in flight so authenticated late events can still be recorded and reconciled. Do not delete guest orders or payment attempts during rollback.

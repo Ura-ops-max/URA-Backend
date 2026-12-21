@@ -10,8 +10,10 @@ import {
   createBookTransfer,
   fromMinorUnits,
   getNuvionAccount,
+  getOrCreateAccountDetails,
   getOrCreateUserNuvionAccount,
   getPlatformEscrowAccount,
+  listAccountDetails,
   toMinorUnits,
 } from '@/services/nuvion.service';
 import { scheduleRelease } from '@/services/release-schedule.service';
@@ -19,6 +21,15 @@ import { cancelCourierBooking } from '@/services/courier.service';
 import { invalidateWalletCache } from '@/services/wallet.service';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+export interface PersistentBankDetails {
+  accountId: string;
+  nuvionBan: string;
+  name: string;
+  accountNumber: string | null;
+  bankName: string | null;
+  accountName: string | null;
+}
 
 export async function enqueueRelease(
   orderId: unknown,
@@ -67,6 +78,100 @@ export async function ensureUserNuvionAccount(
   return { accountId: acc.id, nuvionBan: acc.nuvion_ban, name };
 }
 
+/**
+ * Ensure the user has a persistent NGN checking account AND permanent virtual
+ * bank account coordinates (stored on the User record so they are reused).
+ */
+export async function ensureUserBankDetails(
+  userId: unknown
+): Promise<PersistentBankDetails | null> {
+  const u = await User.findById(userId)
+    .select(
+      'firstName lastName nuvionAccountId nuvionBan nuvionAccountNumber nuvionBankName nuvionAccountName'
+    )
+    .lean();
+  if (!u) return null;
+
+  const base = await ensureUserNuvionAccount(userId);
+  if (!base) return null;
+
+  let accountNumber = u.nuvionAccountNumber || null;
+  let bankName = u.nuvionBankName || null;
+  let accountName = u.nuvionAccountName || null;
+
+  if (!accountNumber) {
+    let details = await getOrCreateAccountDetails(base.accountId);
+    if (details.status !== 'active' || !details.account_number) {
+      for (let i = 0; i < 2; i++) {
+        await new Promise(r => setTimeout(r, 600));
+        const list = await listAccountDetails({ accountId: base.accountId });
+        const active = list.find(d => d.status === 'active' && d.account_number);
+        if (active) {
+          details = active;
+          break;
+        }
+      }
+    }
+
+    if (details.account_number) {
+      accountNumber = details.account_number;
+      bankName = details.issuer?.name || details.issuer?.short_name || 'Nuvion Bank';
+      accountName = details.beneficiary_name || details.name || base.name;
+      await User.updateOne(
+        { _id: userId },
+        {
+          $set: {
+            nuvionAccountNumber: accountNumber,
+            nuvionBankName: bankName,
+            nuvionAccountName: accountName,
+          },
+        }
+      );
+    }
+  }
+
+  return {
+    ...base,
+    accountNumber,
+    bankName,
+    accountName,
+  };
+}
+
+let cachedEscrowBankDetails: PersistentBankDetails | null = null;
+
+/**
+ * Ensure URA's persistent platform escrow account has permanent NGN bank details.
+ */
+export async function ensurePlatformEscrowBankDetails(): Promise<PersistentBankDetails> {
+  if (cachedEscrowBankDetails?.accountNumber) return cachedEscrowBankDetails;
+
+  const escrow = await getPlatformEscrowAccount();
+  let details = await getOrCreateAccountDetails(escrow.id);
+  if (details.status !== 'active' || !details.account_number) {
+    for (let i = 0; i < 2; i++) {
+      await new Promise(r => setTimeout(r, 600));
+      const list = await listAccountDetails({ accountId: escrow.id });
+      const active = list.find(d => d.status === 'active' && d.account_number);
+      if (active) {
+        details = active;
+        break;
+      }
+    }
+  }
+
+  const info: PersistentBankDetails = {
+    accountId: escrow.id,
+    nuvionBan: escrow.nuvionBan,
+    name: 'URA Platform Escrow',
+    accountNumber: details.account_number || null,
+    bankName: details.issuer?.name || details.issuer?.short_name || 'Nuvion Bank',
+    accountName: details.beneficiary_name || details.name || 'URA Platform Escrow',
+  };
+  if (info.accountNumber) cachedEscrowBankDetails = info;
+  return info;
+}
+
 export async function sellerNuvionAccount(
   order: IOrder
 ): Promise<{ accountId: string; nuvionBan: string; name: string } | null> {
@@ -77,14 +182,35 @@ export async function sellerNuvionAccount(
   return { ...acc, name: (biz as any).businessName || acc.name };
 }
 
+export async function sellerNuvionBankDetails(
+  order: IOrder
+): Promise<PersistentBankDetails | null> {
+  const biz = await Business.findById(order.business).select('owner businessName').lean();
+  if (!biz) return null;
+  const details = await ensureUserBankDetails((biz as any).owner);
+  if (!details) return null;
+  return { ...details, name: (biz as any).businessName || details.name };
+}
+
 export const orderItemsTotal = (order: IOrder): number =>
   order.itemsTotal ?? order.items.reduce((s, i) => s + i.price * i.quantity, 0);
 
+export const orderFeeTotal = (order: IOrder): number => {
+  const delivery = order.deliveryFeeCharged ?? order.deliveryFee ?? 0;
+  const platform = order.platformFee ?? 0;
+  return Math.max(0, Math.round((delivery + platform) * 100) / 100);
+};
+
 /**
  * Apply a verified Nuvion inflow transfer to an order:
- * 1. Marks the order paid once.
- * 2. Sweeps the collection account balance into URA's Platform Escrow Account.
- * 3. Schedules auto-release (protected) or queues immediate release (normal).
+ * - Normal Payment (settled into seller's persistent account):
+ *   1. Marks order paid once (linking nuvionInflowTransferId).
+ *   2. Instantly splits delivery + platform fee back to URA's platform escrow account
+ *      via free internal `book-transfer`.
+ *   3. Marks payoutReleasedAt because the seller already holds their goods subtotal.
+ * - Buyer-Protected Payment (settled into URA's platform escrow account):
+ *   1. Marks order paid once.
+ *   2. Schedules auto-release (funds stay in escrow until confirmation/auto-release/claim).
  */
 export async function applyInflowToOrder(
   order: IOrder,
@@ -102,11 +228,21 @@ export async function applyInflowToOrder(
     return order;
   }
 
-  if (order.paymentStatus === 'pending') {
-    await Order.updateOne(
-      { _id: order._id, nuvionInflowTransferId: { $exists: false } },
-      { $set: { nuvionInflowTransferId: transfer.id } }
-    );
+  // Claim this inflow transfer ID atomically so one payment can never pay two orders.
+  const claimed = await Order.findOneAndUpdate(
+    {
+      _id: order._id,
+      $or: [
+        { nuvionInflowTransferId: { $exists: false } },
+        { nuvionInflowTransferId: transfer.id },
+      ],
+    },
+    { $set: { nuvionInflowTransferId: transfer.id } },
+    { new: true }
+  );
+  if (!claimed) return order;
+
+  if (claimed.paymentStatus === 'pending') {
     await markOrderPaid(order._id, transfer.id, {
       provider: 'nuvion',
       accountId: transfer.account_id,
@@ -115,51 +251,100 @@ export async function applyInflowToOrder(
     });
   }
 
-  // Sweep funds from the per-order collection account into the Platform Escrow Account.
-  if (order.nuvionCollectionAccountId && transfer.account_id === order.nuvionCollectionAccountId) {
-    try {
-      const escrowAcc = await getPlatformEscrowAccount();
-      if (order.nuvionCollectionAccountId !== escrowAcc.id) {
-        const colAcc = await getNuvionAccount(order.nuvionCollectionAccountId);
-        const sweepMinor = Math.min(colAcc.balance?.available ?? 0, transfer.amount);
-        if (sweepMinor > 0) {
-          await createBookTransfer({
-            sourceAccountId: order.nuvionCollectionAccountId,
+  let current = (await Order.findById(order._id)) ?? claimed;
+  const escrowAcc = await getPlatformEscrowAccount();
+
+  if (current.paymentType === 'normal') {
+    // If paid directly into the seller's persistent account, instantly split URA's fee.
+    if (transfer.account_id !== escrowAcc.id) {
+      const feeNaira = orderFeeTotal(current);
+      const feeMinor = toMinorUnits(feeNaira);
+      let feeTransferId = current.nuvionFeeSplitTransferId;
+
+      if (!feeTransferId && feeMinor > 0) {
+        try {
+          const tx = await createBookTransfer({
+            sourceAccountId: transfer.account_id,
             recipientNuvionBan: escrowAcc.nuvionBan,
             recipientName: 'URA Platform Escrow',
-            amountMinor: sweepMinor,
+            amountMinor: feeMinor,
             currency: 'NGN',
-            narration: `Escrow sweep for order ${order.orderNumber}`,
-            uniqueReference: `sweep-${String(order._id)}-${transfer.id}`,
-            meta: { orderId: String(order._id), type: 'escrow-sweep' },
+            narration: `URA fee split for order ${current.orderNumber}`,
+            uniqueReference: `fee-split-${String(current._id)}-${transfer.id}`,
+            meta: { orderId: String(current._id), type: 'fee-split' },
           });
+          feeTransferId = tx.id;
+        } catch (e: any) {
+          if (!(e instanceof NuvionError && e.code === 'CONFLICT')) {
+            await flagOrder(
+              current._id,
+              `Instant fee split failed (₦${feeNaira}): ${e?.message}`.slice(0, 300)
+            );
+          }
         }
       }
-    } catch (e: any) {
-      // If sweep already happened (409 duplicate unique_reference), ignore.
-      if (!(e instanceof NuvionError && e.code === 'CONFLICT')) {
-        console.warn(`[payment-sync] sweep failed for order ${order._id}:`, e?.message);
+
+      const done = await Order.findOneAndUpdate(
+        { _id: current._id, payoutReleasedAt: { $exists: false } },
+        {
+          $set: {
+            payoutReleasedAt: new Date(),
+            releasedBy: 'auto',
+            ...(feeTransferId ? { nuvionFeeSplitTransferId: feeTransferId } : {}),
+          },
+        },
+        { new: true }
+      );
+      if (done) {
+        invalidateWalletCache(transfer.account_id);
+        notifyOrderEvent(done, 'PAYOUT_RELEASED').catch(() => {});
+        return done;
       }
+      return (await Order.findById(current._id)) ?? current;
     }
+
+    // Legacy path (if an older order used a disposable account or escrow account)
+    if (current.paymentStatus === 'paid' && !current.payoutReleasedAt) {
+      await enqueueRelease(order._id);
+    }
+    return current;
   }
 
-  let current = (await Order.findById(order._id)) ?? order;
-
+  // Buyer-Protected: funds stay in escrow; schedule auto-release window.
   if (
     current.paymentStatus === 'paid' &&
-    current.paymentType !== 'normal' &&
     (!current.autoReleaseAt || !current.claimableAt)
   ) {
     await scheduleRelease(order._id);
     current = (await Order.findById(order._id)) ?? current;
   }
 
+  // If a legacy disposable account received the protected payment, sweep it to escrow.
   if (
-    current.paymentType === 'normal' &&
-    current.paymentStatus === 'paid' &&
-    !current.payoutReleasedAt
+    current.nuvionCollectionAccountId &&
+    transfer.account_id === current.nuvionCollectionAccountId &&
+    transfer.account_id !== escrowAcc.id
   ) {
-    await enqueueRelease(order._id);
+    try {
+      const colAcc = await getNuvionAccount(current.nuvionCollectionAccountId);
+      const sweepMinor = Math.min(colAcc.balance?.available ?? 0, transfer.amount);
+      if (sweepMinor > 0) {
+        await createBookTransfer({
+          sourceAccountId: current.nuvionCollectionAccountId,
+          recipientNuvionBan: escrowAcc.nuvionBan,
+          recipientName: 'URA Platform Escrow',
+          amountMinor: sweepMinor,
+          currency: 'NGN',
+          narration: `Escrow sweep for order ${current.orderNumber}`,
+          uniqueReference: `sweep-${String(current._id)}-${transfer.id}`,
+          meta: { orderId: String(current._id), type: 'escrow-sweep' },
+        });
+      }
+    } catch (e: any) {
+      if (!(e instanceof NuvionError && e.code === 'CONFLICT')) {
+        console.warn(`[payment-sync] sweep failed for order ${current._id}:`, e?.message);
+      }
+    }
   }
 
   return current;
@@ -167,7 +352,7 @@ export async function applyInflowToOrder(
 
 /**
  * Release the order's goods subtotal from URA's Platform Escrow Account to the
- * seller's Nuvion account via instant book-transfer.
+ * seller's persistent Nuvion account via instant book-transfer.
  */
 export async function releaseOrderToSeller(
   order: IOrder,
@@ -200,7 +385,6 @@ export async function releaseOrderToSeller(
       });
       transferId = tx.id;
     } catch (e) {
-      // 409 means the transfer with `release-${orderId}` already succeeded earlier.
       if (!(e instanceof NuvionError && e.code === 'CONFLICT')) throw e;
     }
   }
@@ -211,6 +395,7 @@ export async function releaseOrderToSeller(
     ...(transferId ? { nuvionReleaseTransferId: transferId } : {}),
   };
   if (order.paymentType !== 'normal') set.status = OrderStatus.DELIVERED;
+  set.fulfilmentStatus = 'delivered';
 
   const done = await Order.findOneAndUpdate(
     { _id: order._id, payoutReleasedAt: { $exists: false } },
@@ -220,7 +405,9 @@ export async function releaseOrderToSeller(
 
   if (done) {
     invalidateWalletCache(seller.accountId);
-    notifyOrderEvent(done, done.paymentType === 'normal' ? 'PAYOUT_RELEASED' : 'DELIVERED').catch(() => {});
+    notifyOrderEvent(done, done.paymentType === 'normal' ? 'PAYOUT_RELEASED' : 'DELIVERED').catch(
+      () => {}
+    );
     return done;
   }
   return (await Order.findById(order._id)) ?? order;
@@ -228,7 +415,7 @@ export async function releaseOrderToSeller(
 
 /**
  * Refund the order's totalAmount from URA's Platform Escrow Account back to
- * the buyer's Nuvion account via instant book-transfer.
+ * the buyer's persistent Nuvion account via instant book-transfer.
  */
 export async function refundOrderToBuyer(
   order: IOrder,
@@ -295,6 +482,34 @@ export async function refundOrderToBuyer(
   }
 
   return (await Order.findById(order._id)) ?? order;
+}
+
+/**
+ * Find the matching pending order for an inflow on a persistent (shared) account.
+ * Matches exact totalAmount (within ₦0.01) and excludes already-claimed orders.
+ */
+export async function findOrderForInflow(
+  accountId: string,
+  transferId: string,
+  amountNaira: number
+): Promise<IOrder | null> {
+  if (!accountId) return null;
+
+  // Already linked to this exact transfer (idempotent retry)
+  const linked = await Order.findOne({ nuvionInflowTransferId: transferId });
+  if (linked) return linked;
+
+  // Match the most recent pending order expecting this exact amount on this account
+  const candidates = await Order.find({
+    nuvionCollectionAccountId: accountId,
+    paymentStatus: 'pending',
+    status: { $nin: [OrderStatus.CANCELLED, OrderStatus.REFUNDED] },
+    nuvionInflowTransferId: { $exists: false },
+  })
+    .sort({ createdAt: -1 })
+    .limit(20);
+
+  return candidates.find(o => Math.abs(o.totalAmount - amountNaira) <= 0.01) ?? null;
 }
 
 export async function findOrderForAccount(accountId?: string): Promise<IOrder | null> {

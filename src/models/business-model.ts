@@ -64,6 +64,25 @@ export interface IBusiness extends Document {
   totalReviews: number; // Added
   loanEligibility: number;
   descriptionVector?: number[];
+  /** Checkout settings never grant access to a wallet or change the legal recipient. */
+  checkout?: {
+    pickupReservationEnabled?: boolean;
+    flutterwave?: {
+      status?: 'setup_required' | 'under_review' | 'active' | 'action_needed' | 'suspended';
+      subaccountId?: string;
+      legalMerchantId?: Types.ObjectId;
+      splitChargeType?: 'flat' | 'flat_subaccount' | 'percentage';
+      splitChargeKobo?: number;
+      approvedAt?: Date;
+      termsVersion?: string;
+    };
+    nuvion?: {
+      status?: 'setup_required' | 'under_review' | 'active' | 'action_needed' | 'suspended';
+      legalMerchantId?: Types.ObjectId;
+      receivingAccountId?: string;
+      approvedAt?: Date;
+    };
+  };
 }
 
 const businessSchema = new Schema<IBusiness>(
@@ -136,6 +155,24 @@ const businessSchema = new Schema<IBusiness>(
 
     loanEligibility: { type: Number, default: 0 },
     descriptionVector: { type: [Number], select: false },
+    checkout: {
+      pickupReservationEnabled: { type: Boolean, default: false },
+      flutterwave: {
+        status: { type: String, enum: ['setup_required', 'under_review', 'active', 'action_needed', 'suspended'], default: 'setup_required' },
+        subaccountId: { type: String, select: false },
+        legalMerchantId: { type: Schema.Types.ObjectId, ref: 'LegalMerchant' },
+        splitChargeType: { type: String, enum: ['flat', 'flat_subaccount', 'percentage'] },
+        splitChargeKobo: { type: Number, min: 0 },
+        approvedAt: Date,
+        termsVersion: String,
+      },
+      nuvion: {
+        status: { type: String, enum: ['setup_required', 'under_review', 'active', 'action_needed', 'suspended'], default: 'setup_required' },
+        legalMerchantId: { type: Schema.Types.ObjectId, ref: 'LegalMerchant' },
+        receivingAccountId: { type: String, select: false },
+        approvedAt: Date,
+      },
+    },
   },
   { timestamps: true }
 );

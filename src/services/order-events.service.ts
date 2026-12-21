@@ -17,6 +17,7 @@ import { config } from '@/config/env.config';
 import { shortName } from '@/services/order-view.service';
 
 export type OrderEvent =
+  | 'RESERVED'
   | 'PAID'
   | 'SHIPPED'
   | 'READY_FOR_PICKUP'
@@ -86,7 +87,8 @@ export function paidPopupText(
 export async function markOrderPaid(
   orderId: unknown,
   transactionRef: string,
-  details?: unknown
+  details?: unknown,
+  provider: 'nuvion' | 'flutterwave' | 'manual' = 'nuvion'
 ): Promise<IOrder | null> {
   const order = await Order.findOneAndUpdate(
     { _id: orderId, paymentStatus: 'pending' },
@@ -94,8 +96,10 @@ export async function markOrderPaid(
       $set: {
         paymentStatus: 'paid',
         status: OrderStatus.PROCESSING,
+        fulfilmentStatus: provider === 'manual' ? 'collected' : 'paid',
+        ...(provider === 'flutterwave' ? { settlementStatus: 'pending' } : provider === 'manual' ? { settlementStatus: 'not_applicable' } : {}),
         paidAt: new Date(),
-        payment: { provider: 'payluk', transactionRef, details },
+        payment: { provider, transactionRef, details },
       },
     },
     { new: true }
@@ -122,7 +126,11 @@ export async function markOrderPaid(
     }
   }
 
-  await Cart.findOneAndDelete({ user: order.user });
+  if (order.user && order.publicCheckout) {
+    await Cart.updateOne({ user: order.user }, { $pull: { items: { product: { $in: order.items.map(item => item.product) } } } });
+  } else if (order.user) {
+    await Cart.findOneAndDelete({ user: order.user });
+  }
 
   notifyOrderEvent(
     order,
@@ -144,7 +152,18 @@ async function getParties(order: IOrder) {
   const seller = business
     ? await User.findById(business.owner).select('firstName lastName email')
     : null;
-  return { buyer, business, seller };
+  return {
+    buyer: buyer || (order.guest ? {
+      _id: undefined,
+      firstName: order.guest.firstName || 'Guest',
+      lastName: order.guest.lastName || 'shopper',
+      email: order.guest.email,
+      phone: order.guest.phone,
+    } : null),
+    signedInBuyer: buyer,
+    business,
+    seller,
+  };
 }
 
 /** Tell the buyer and the seller what just happened to an order. */
@@ -153,7 +172,7 @@ export async function notifyOrderEvent(
   event: OrderEvent,
   extra: { note?: string } = {}
 ): Promise<void> {
-  const { buyer, business, seller } = await getParties(order);
+  const { buyer, signedInBuyer, business, seller } = await getParties(order);
   if (!buyer || !business || !seller) {
     console.warn('[order-events] missing buyer/business/seller for order', order.orderNumber);
     return;
@@ -178,6 +197,10 @@ export async function notifyOrderEvent(
       : ' Tap "Ready for pickup", or "I\'ll deliver it myself".';
 
   const copy: Record<OrderEvent, { buyer?: [string, string]; seller?: [string, string] }> = {
+    RESERVED: {
+      buyer: ['Pickup reserved', `Your order ${order.orderNumber} is reserved for pickup. Payment has not been received.`],
+      seller: ['Unpaid pickup reservation', `${buyerName} reserved order ${order.orderNumber}. Collect payment at pickup; this is not a paid order.`],
+    },
     PAID: isNormal
       ? {
           buyer: [
@@ -351,6 +374,12 @@ export async function notifyOrderEvent(
       ],
     },
   };
+  if (event === 'PAID' && order.payment?.provider === 'manual') {
+    copy.PAID = {
+      buyer: ['Pickup payment recorded', `The store recorded your payment for order ${order.orderNumber} (${total}).`],
+      seller: [`Pickup order collected ${order.orderNumber}`, `Payment was recorded in store for ${total}.`],
+    };
+  }
 
   const msgs = copy[event];
   // One short line for the pop-up and the push. The seller's new-paid-order
@@ -359,7 +388,7 @@ export async function notifyOrderEvent(
   const relatedId = String(order._id);
 
   // Buyer: in-app (sent "from" the shop) + email.
-  if (msgs.buyer) {
+  if (msgs.buyer && signedInBuyer) {
     const [title, message] = msgs.buyer;
     await trackEvent({
       targetId: String(buyer._id),
@@ -376,8 +405,8 @@ export async function notifyOrderEvent(
         modelType: 'Order',
       },
     }).catch(e => console.error('[order-events] buyer notice failed:', e));
-    if (buyer.email)
-      sendOrderEmail(buyer.email, title, message, `${config.frontend.url}${orderLink}`);
+    if (signedInBuyer.email)
+      sendOrderEmail(signedInBuyer.email, title, message, `${config.frontend.url}${orderLink}`);
   }
 
   // Seller: in-app (sent "from" the buyer) + email.
@@ -393,8 +422,8 @@ export async function notifyOrderEvent(
         type: 'BUSINESS',
         title,
         message,
-        sender: String(buyer._id),
-        senderModel: 'User',
+        sender: String(signedInBuyer?._id ?? business._id),
+        senderModel: signedInBuyer ? 'User' : 'Business',
         relatedId,
         modelType: 'Order',
         ...(sellerSummary ? { summary: sellerSummary } : {}),

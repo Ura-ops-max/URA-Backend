@@ -18,9 +18,23 @@ export interface IOrderItem {
 }
 
 export interface IPaymentDetails {
-  provider: 'nuvion';
+  provider: 'nuvion' | 'flutterwave' | 'manual';
   transactionRef: string;
   details?: any;
+}
+
+export interface IPaymentAttempt {
+  provider: 'nuvion' | 'flutterwave';
+  method: 'bank_transfer' | 'card';
+  reference: string;
+  idempotencyKey: string;
+  status: 'pending' | 'paid' | 'failed' | 'review' | 'unknown';
+  amountKobo: number;
+  currency: 'NGN';
+  providerTransactionId?: string;
+  checkoutUrl?: string;
+  createdAt: Date;
+  verifiedAt?: Date;
 }
 
 export interface IDisputeEntry {
@@ -32,7 +46,13 @@ export interface IDisputeEntry {
 }
 
 export interface IOrder extends Document {
-  user: mongoose.Types.ObjectId;
+  user?: mongoose.Types.ObjectId;
+  publicCheckout?: boolean;
+  /** Guest checkout keeps no User or Nuvion entity. Access is hash-only. */
+  guest?: { email?: string; phone: string; firstName?: string; lastName?: string };
+  guestAccessTokenHash?: string;
+  guestAccessExpiresAt?: Date;
+  guestCheckoutIdempotencyKey?: string;
   business: mongoose.Types.ObjectId;
   items: IOrderItem[];
   /** Items subtotal + deliveryFee — this is what the buyer is charged. */
@@ -51,14 +71,22 @@ export interface IOrder extends Document {
   };
   status: OrderStatus;
   paymentStatus: 'pending' | 'paid' | 'failed';
-  paymentMethod: 'card' | 'transfer' | 'wallet';
+  fulfilmentStatus?: 'unpaid_reservation' | 'paid' | 'packed' | 'ready' | 'collected' | 'delivered' | 'cancelled';
+  settlementStatus?: 'not_applicable' | 'pending' | 'settled' | 'failed' | 'review';
+  refundStatus?: 'none' | 'pending' | 'partial' | 'refunded' | 'disputed';
+  paymentMethod: 'card' | 'transfer' | 'wallet' | 'reservation';
+  pickupReservationStatus?: 'reserved' | 'collected' | 'cancelled' | 'expired';
+  pickupReservationExpiresAt?: Date;
+  pickupPaymentAudit?: Array<{ actor: mongoose.Types.ObjectId; method: 'cash' | 'pos' | 'other'; amountKobo: number; recordedAt: Date; note?: string }>;
   payment?: IPaymentDetails;
+  paymentAttempts?: IPaymentAttempt[];
   nuvionCollectionAccountId?: string;
   nuvionCollectionBan?: string;
   nuvionAccountNumber?: string;
   nuvionBankName?: string;
   nuvionAccountName?: string;
   nuvionInflowTransferId?: string;
+  nuvionFeeSplitTransferId?: string;
   nuvionReleaseTransferId?: string;
   nuvionRefundTransferId?: string;
   disputeEntries?: IDisputeEntry[];
@@ -143,7 +171,17 @@ export interface IOrder extends Document {
 
 const OrderSchema: Schema = new Schema(
   {
-    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: false, index: true },
+    publicCheckout: { type: Boolean, default: false, index: true },
+    guest: {
+      email: { type: String, trim: true, lowercase: true },
+      phone: { type: String, trim: true },
+      firstName: { type: String, trim: true },
+      lastName: { type: String, trim: true },
+    },
+    guestAccessTokenHash: { type: String, select: false, sparse: true, unique: true },
+    guestAccessExpiresAt: { type: Date, index: true },
+    guestCheckoutIdempotencyKey: { type: String, sparse: true, unique: true, select: false },
     business: { type: Schema.Types.ObjectId, ref: 'Business', required: true },
     orderNumber: { type: String, required: true, unique: true },
     items: [
@@ -178,19 +216,47 @@ const OrderSchema: Schema = new Schema(
       enum: ['pending', 'paid', 'failed'],
       default: 'pending',
     },
-    paymentMethod: { type: String, required: true },
+    fulfilmentStatus: { type: String, enum: ['unpaid_reservation', 'paid', 'packed', 'ready', 'collected', 'delivered', 'cancelled'], index: true },
+    settlementStatus: { type: String, enum: ['not_applicable', 'pending', 'settled', 'failed', 'review'], default: 'not_applicable', index: true },
+    refundStatus: { type: String, enum: ['none', 'pending', 'partial', 'refunded', 'disputed'], default: 'none', index: true },
+    paymentMethod: { type: String, enum: ['card', 'transfer', 'wallet', 'reservation'], required: true },
+    pickupReservationStatus: { type: String, enum: ['reserved', 'collected', 'cancelled', 'expired'] },
+    pickupReservationExpiresAt: { type: Date, index: true },
+    pickupPaymentAudit: [{
+      actor: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+      method: { type: String, enum: ['cash', 'pos', 'other'], required: true },
+      amountKobo: { type: Number, required: true, min: 1 },
+      recordedAt: { type: Date, default: Date.now, required: true },
+      note: { type: String, maxlength: 300 },
+    }],
     payment: {
       provider: String,
       transactionRef: String,
       details: Schema.Types.Mixed,
     },
+    paymentAttempts: [
+      {
+        provider: { type: String, enum: ['nuvion', 'flutterwave'], required: true },
+        method: { type: String, enum: ['bank_transfer', 'card'], required: true },
+        reference: { type: String, required: true },
+        idempotencyKey: { type: String, required: true },
+        status: { type: String, enum: ['pending', 'paid', 'failed', 'review', 'unknown'], default: 'pending' },
+        amountKobo: { type: Number, required: true },
+        currency: { type: String, enum: ['NGN'], default: 'NGN' },
+        providerTransactionId: String,
+        checkoutUrl: String,
+        createdAt: { type: Date, default: Date.now },
+        verifiedAt: Date,
+      },
+    ],
 
-    nuvionCollectionAccountId: { type: String, index: true },
+    nuvionCollectionAccountId: { type: String },
     nuvionCollectionBan: { type: String },
     nuvionAccountNumber: { type: String },
     nuvionBankName: { type: String },
     nuvionAccountName: { type: String },
-    nuvionInflowTransferId: { type: String },
+    nuvionInflowTransferId: { type: String, sparse: true, index: true },
+    nuvionFeeSplitTransferId: { type: String },
     nuvionReleaseTransferId: { type: String },
     nuvionRefundTransferId: { type: String },
     disputeEntries: [
@@ -260,6 +326,10 @@ OrderSchema.index({ paymentStatus: 1, stockReserved: 1, reservedUntil: 1 });
 // Couriers look orders up by tracking number (webhooks and tracking).
 OrderSchema.index({ trackingNumber: 1 });
 OrderSchema.index({ nuvionCollectionAccountId: 1 });
+OrderSchema.index(
+  { 'paymentAttempts.provider': 1, 'paymentAttempts.providerTransactionId': 1 },
+  { unique: true, sparse: true, name: 'unique_provider_payment_transaction' }
+);
 // The auto-release job finds due Buyer-Protected orders quickly.
 OrderSchema.index({ paymentStatus: 1, autoReleaseAt: 1 });
 

@@ -23,6 +23,8 @@ import publicBusinessRoutes from '@/routes/public-business.routes';
 import adsRoutes from '@/routes/ads.routes';
 import pushRoutes from '@/routes/push.routes';
 import seoRoutes from '@/routes/seo.routes';
+import publicCheckoutRoutes from '@/routes/public-checkout.routes';
+import merchantRoutes from '@/routes/merchant.routes';
 
 const router = Router();
 
@@ -51,6 +53,8 @@ router.use('/admin', adminRoutes);
 router.use('/assistant', assistantRoutes);
 router.use('/delivery', deliveryRoutes);
 router.use('/businesses', publicBusinessRoutes);
+router.use('/public', publicCheckoutRoutes);
+router.use('/merchant', merchantRoutes);
 router.use('/ads', adsRoutes);
 
 export default router;

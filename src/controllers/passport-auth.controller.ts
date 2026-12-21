@@ -23,7 +23,7 @@ import { blacklistToken } from '@/services/token-blacklist.service';
 import { config } from '@/config/env.config';
 import { HTTP_STATUS } from '@/constants';
 import { trackEvent } from '@/services/track-event.service';
-import { getOrCreateUserNuvionAccount } from '@/services/nuvion.service';
+import { ensureWalletProfile } from '@/services/wallet-profile.service';
 
 /**
  * Register new user (Local)
@@ -72,22 +72,9 @@ export const register = asyncHandler(async (req: Request, res: Response): Promis
       );
       user = created;
 
-      // Create the Nuvion account (best-effort)
-      try {
-        const acc = await getOrCreateUserNuvionAccount(String(user._id));
-        await User.updateOne(
-          { _id: user._id },
-          { nuvionAccountId: acc.id, nuvionBan: acc.nuvion_ban },
-          { session }
-        );
-        user.nuvionAccountId = acc.id;
-        user.nuvionBan = acc.nuvion_ban;
-      } catch (e) {
-        console.error(
-          '[register] Nuvion account creation failed (continuing without it):',
-          (e as Error).message
-        );
-      }
+      // The wallet profile is internal and inactive. Provider accounts are only
+      // provisioned after explicit owner activation and provider approval.
+      await ensureWalletProfile(String(user._id), session);
     });
   } finally {
     await session.endSession();
@@ -131,6 +118,7 @@ export const login = asyncHandler(
 
       user.lastLoginAt = new Date();
       await user.save();
+      await ensureWalletProfile(String(user._id), undefined, user.nuvionAccountId);
 
       // 🚨 TRACK EVENT: Successful Login
       await trackEvent({
@@ -175,6 +163,7 @@ export const googleCallback = asyncHandler(
 
       user.lastLoginAt = new Date();
       await user.save();
+      await ensureWalletProfile(String(user._id), undefined, user.nuvionAccountId);
 
       const accessToken = generateAccessToken({ userId: user.id, email: user.email });
       const refreshToken = generateRefreshToken({ userId: user.id, email: user.email });
@@ -218,6 +207,7 @@ export const microsoftCallback = asyncHandler(
 
       user.lastLoginAt = new Date();
       await user.save();
+      await ensureWalletProfile(String(user._id), undefined, user.nuvionAccountId);
 
       const accessToken = generateAccessToken({ userId: user.id, email: user.email });
       const refreshToken = generateRefreshToken({ userId: user.id, email: user.email });

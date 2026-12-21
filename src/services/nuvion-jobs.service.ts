@@ -1,13 +1,15 @@
 import Order from '@/models/order-model';
 import { INuvionJob, NuvionJob } from '@/models/nuvion-job-model';
-import { NuvionError, getTransfer } from '@/services/nuvion.service';
+import { NuvionError, fromMinorUnits, getTransfer } from '@/services/nuvion.service';
 import {
   applyInflowToOrder,
-  findOrderForAccount,
+  findOrderForInflow,
   flagOrder,
   releaseOrderToSeller,
 } from '@/services/payment-sync.service';
+import { User } from '@/models/user-model';
 import { isAutoReleasable } from '@/services/release-schedule.service';
+import { applyFlutterwavePayment } from '@/services/flutterwave-payment.service';
 
 const POLL_MS = 3_000;
 const LOCK_MS = 5 * 60_000;
@@ -42,19 +44,29 @@ export async function runWebhook(job: INuvionJob): Promise<void> {
   const event = String(job.payload.event || '');
   const data = (job.payload.data || {}) as Record<string, any>;
 
+  if (job.payload.provider === 'flutterwave') {
+    if (event !== 'charge.completed') throw new Skip(`ignored Flutterwave event ${event}`);
+    const transactionId = data.id == null ? '' : String(data.id);
+    const txRef = typeof data.tx_ref === 'string' ? data.tx_ref : '';
+    if (!transactionId || !txRef) throw new Skip('Flutterwave event missing transaction id or reference');
+    await applyFlutterwavePayment(data.order_id ? String(data.order_id) : undefined, txRef, transactionId);
+    return;
+  }
+
   if (event === 'inflows.completed') {
     const transferId = data.id ? String(data.id) : '';
     const accountId = data.account_id ? String(data.account_id) : '';
     if (!transferId || !accountId) throw new Skip('inflow missing id or account_id');
 
-    const order = await findOrderForAccount(accountId);
-    if (!order) {
-      // Could be a direct wallet top-up into a user's personal Nuvion account; no order action needed.
-      throw new Skip(`no order for collection account ${accountId}`);
-    }
-
     // Confirm state directly with Nuvion per webhook best practices.
     const verified = await getTransfer(transferId);
+    const amountNaira = fromMinorUnits(verified.amount);
+    const order = await findOrderForInflow(accountId, transferId, amountNaira);
+    if (!order) {
+      // Could be a direct wallet top-up into a user's personal Nuvion account.
+      throw new Skip(`no matching pending order for account ${accountId} amount ${amountNaira}`);
+    }
+
     await applyInflowToOrder(order, verified);
     return;
   }
@@ -64,13 +76,30 @@ export async function runWebhook(job: INuvionJob): Promise<void> {
     if (!accountId || data.status !== 'active' || !data.account_number) {
       throw new Skip('account_details not active');
     }
-    await Order.updateOne(
-      { nuvionCollectionAccountId: accountId },
+    const accountNumber = String(data.account_number);
+    const bankName = String(data.issuer?.name || data.issuer?.short_name || 'Nuvion Bank');
+    const accountName = String(data.beneficiary_name || data.name || 'URA Marketplace');
+
+    // Update persistent user record if this account belongs to a user.
+    await User.updateOne(
+      { nuvionAccountId: accountId },
       {
         $set: {
-          nuvionAccountNumber: String(data.account_number),
-          nuvionBankName: String(data.issuer?.name || data.issuer?.short_name || 'Nuvion Bank'),
-          nuvionAccountName: String(data.beneficiary_name || data.name || 'URA Marketplace'),
+          nuvionAccountNumber: accountNumber,
+          nuvionBankName: bankName,
+          nuvionAccountName: accountName,
+        },
+      }
+    );
+
+    // Also update any pending orders waiting on this account's bank details.
+    await Order.updateMany(
+      { nuvionCollectionAccountId: accountId, paymentStatus: 'pending' },
+      {
+        $set: {
+          nuvionAccountNumber: accountNumber,
+          nuvionBankName: bankName,
+          nuvionAccountName: accountName,
         },
       }
     );
