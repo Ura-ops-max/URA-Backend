@@ -15,6 +15,7 @@ import { NuvionWebhookEvent } from '@/models/nuvion-webhook-event-model';
 import { NuvionJob } from '@/models/nuvion-job-model';
 import { applyChowdeckEvent, verifyChowdeckSignature } from '@/services/chowdeck-webhook.service';
 import { parseChowdeckEvent } from '@/services/courier.service';
+import { getNuvionWebhookSecret, nuvionEnvironment } from '@/services/nuvion.service';
 
 const router = express.Router();
 
@@ -87,9 +88,9 @@ export function verifyNuvionSignature(
 const HANDLED_NUVION_EVENTS = /^(inflows\.completed|outflows\.(completed|failed|cancelled)|funding_sessions\.updated|account_details\.updated)$/;
 
 router.post('/nuvion', async (req, res) => {
-  const secret = (process.env.NUVION_WEBHOOK_SECRET || '').trim();
+  const secret = getNuvionWebhookSecret();
   if (!secret) {
-    console.error('[webhook] NUVION_WEBHOOK_SECRET is not set; cannot verify Nuvion webhooks');
+    console.error(`[webhook] NUVION_${nuvionEnvironment().toUpperCase()}_WEBHOOK_SECRET is not set; cannot verify Nuvion webhooks`);
     return res.status(500).json({ ok: false });
   }
 

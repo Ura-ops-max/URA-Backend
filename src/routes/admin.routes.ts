@@ -5,7 +5,7 @@ import { ProviderEvent } from '@/models/provider-event-model';
 import { readinessReport } from '@/seo/report';
 import { isAdminUser } from '@/utils/admin.utils';
 import { approveFlutterwaveMerchantRoute } from '@/controllers/merchant-payment.controller';
-import { fromMinorUnits, getTransfer } from '@/services/nuvion.service';
+import { fromMinorUnits, getTransfer, nuvionEnvironment } from '@/services/nuvion.service';
 import { applyInflowToOrder } from '@/services/payment-sync.service';
 
 /**
@@ -23,11 +23,6 @@ async function requireAdmin(req: Request, res: Response, next: NextFunction) {
   }
   next();
 }
-
-const nuvionEnvironment = () => {
-  const baseUrl = process.env.NUVION_BASE_URL || (process.env.NODE_ENV === 'production' ? 'https://api.nuvion.co' : 'https://api.nuvion.dev');
-  return new URL(baseUrl).hostname === 'api.nuvion.co' ? 'production' : 'sandbox';
-};
 
 /** List verified Nuvion credits that could not be safely linked to an order. */
 router.get('/payments/unallocated-nuvion', requireAuth, requireAdmin, async (_req: Request, res: Response) => {

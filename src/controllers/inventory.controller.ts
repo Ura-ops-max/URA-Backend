@@ -4,7 +4,6 @@ import { Types } from 'mongoose';
 import { asyncHandler } from '@/middleware/errorHandler';
 import { Product } from '@/models/product-model';
 import { Business } from '@/models/business-model';
-import { User } from '@/models/user-model';
 import { PRODUCT_CATEGORIES } from '@/constants/categories.constant';
 import { getAuthUserId } from '@/utils/request.utils';
 import { indexProductImage } from '@/controllers/product.controller';
@@ -249,17 +248,6 @@ export const previewBulk = asyncHandler(async (req: Request, res: Response): Pro
 export const commitBulk = asyncHandler(async (req: Request, res: Response): Promise<void> => {
   const owner = await ownerBusiness(req, res);
   if (!owner) return;
-
-  // Same rule as adding one product: the seller needs a payment profile.
-  const user = await User.findById(owner.userId).select('nuvionAccountId');
-  if (!user?.nuvionAccountId) {
-    res.status(403).json({
-      success: false,
-      code: 'NUVION_SETUP_REQUIRED',
-      message: 'Payment profile required to list products. Please complete your Nuvion setup.',
-    });
-    return;
-  }
 
   const rows = readRows(req, res);
   if (!rows) return;

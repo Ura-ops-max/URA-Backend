@@ -25,17 +25,48 @@ export class NuvionError extends Error {
 export const toMinorUnits = (major: number): number => Math.round(Number(major || 0) * 100);
 export const fromMinorUnits = (minor: number): number => Math.round(Number(minor || 0)) / 100;
 
-const DEFAULT_BASE_URL =
-  process.env.NODE_ENV === 'production' ? 'https://api.nuvion.co' : 'https://api.nuvion.dev';
+export type NuvionEnvironment = 'sandbox' | 'production';
+
+const NUVION_URLS: Record<NuvionEnvironment, string> = {
+  sandbox: 'https://api.nuvion.dev',
+  production: 'https://api.nuvion.co',
+};
+
+export function nuvionEnvironment(): NuvionEnvironment {
+  const configured = String(process.env.NUVION_ENVIRONMENT || '').trim().toLowerCase();
+  if (configured === 'sandbox' || configured === 'production') return configured;
+  if (configured) throw new NuvionError('NUVION_ENVIRONMENT must be sandbox or production', 500, 'SERVER');
+  const configuredHost = process.env.NUVION_BASE_URL ? new URL(process.env.NUVION_BASE_URL).hostname : '';
+  if (configuredHost === 'api.nuvion.dev') return 'sandbox';
+  if (configuredHost === 'api.nuvion.co') return 'production';
+  return process.env.NODE_ENV === 'production' ? 'production' : 'sandbox';
+}
 
 function baseUrl(): string {
-  return (process.env.NUVION_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, '');
+  const environment = nuvionEnvironment();
+  const configured = String(process.env.NUVION_BASE_URL || '').trim().replace(/\/+$/, '');
+  const expected = NUVION_URLS[environment];
+  if (configured && new URL(configured).hostname !== new URL(expected).hostname) {
+    throw new NuvionError('NUVION_BASE_URL does not match NUVION_ENVIRONMENT', 500, 'SERVER');
+  }
+  return configured || expected;
 }
 
 function apiKey(): string {
-  const key = (process.env.NUVION_API_KEY || '').trim();
-  if (!key) throw new NuvionError('NUVION_API_KEY is not configured', 500, 'SERVER');
+  const environment = nuvionEnvironment();
+  const environmentKey = (process.env[`NUVION_${environment.toUpperCase()}_API_KEY`] || '').trim();
+  const hasExplicitEnvironment = Boolean(String(process.env.NUVION_ENVIRONMENT || '').trim());
+  const legacyKey = !hasExplicitEnvironment ? (process.env.NUVION_API_KEY || '').trim() : '';
+  const key = environmentKey || legacyKey;
+  if (!key) throw new NuvionError(`NUVION_${environment.toUpperCase()}_API_KEY is not configured`, 500, 'SERVER');
   return key;
+}
+
+export function getNuvionWebhookSecret(): string {
+  const environment = nuvionEnvironment();
+  const environmentSecret = (process.env[`NUVION_${environment.toUpperCase()}_WEBHOOK_SECRET`] || '').trim();
+  const hasExplicitEnvironment = Boolean(String(process.env.NUVION_ENVIRONMENT || '').trim());
+  return environmentSecret || (!hasExplicitEnvironment ? (process.env.NUVION_WEBHOOK_SECRET || '').trim() : '');
 }
 
 const client: AxiosInstance = axios.create({
@@ -228,61 +259,19 @@ export async function listNuvionAccounts(opts?: {
   return [];
 }
 
-/**
- * Get or create a Nuvion NGN checking account for a URA user.
- * Safe to call repeatedly: if the display_name already exists (409), it looks
- * up the existing account by display_name.
- */
-export async function getOrCreateUserNuvionAccount(userId: string): Promise<NuvionAccount> {
-  const displayName = `ura-user-${userId}`;
-  try {
-    return await createNuvionAccount({ displayName, currency: 'NGN', type: 'checking' });
-  } catch (e) {
-    if (e instanceof NuvionError && e.code === 'CONFLICT') {
-      const existing = await listNuvionAccounts({ displayName, currency: 'NGN' });
-      const match = existing.find(a => a.display_name === displayName);
-      if (match) return match;
-    }
-    throw e;
-  }
-}
 
 let cachedEscrowAccount: { id: string; nuvionBan: string } | null = null;
 
-/**
- * Platform escrow/holding account on Nuvion. Uses NUVION_ESCROW_ACCOUNT_ID if
- * configured, otherwise finds or creates `ura-platform-escrow-ngn`.
- */
+/** Return only the pre-provisioned URA escrow account; never create it from checkout. */
 export async function getPlatformEscrowAccount(): Promise<{ id: string; nuvionBan: string }> {
   if (cachedEscrowAccount) return cachedEscrowAccount;
-
   const envId = (process.env.NUVION_ESCROW_ACCOUNT_ID || '').trim();
-  if (envId) {
-    const acc = await getNuvionAccount(envId);
-    cachedEscrowAccount = { id: acc.id, nuvionBan: acc.nuvion_ban };
-    return cachedEscrowAccount;
+  if (!envId) {
+    throw new NuvionError('URA Nuvion escrow account is not configured', 503, 'SERVER');
   }
-
-  const displayName = 'ura-platform-escrow-ngn';
-  try {
-    const created = await createNuvionAccount({
-      displayName,
-      currency: 'NGN',
-      type: 'checking',
-    });
-    cachedEscrowAccount = { id: created.id, nuvionBan: created.nuvion_ban };
-    return cachedEscrowAccount;
-  } catch (e) {
-    if (e instanceof NuvionError && e.code === 'CONFLICT') {
-      const existing = await listNuvionAccounts({ displayName, currency: 'NGN' });
-      const match = existing.find(a => a.display_name === displayName);
-      if (match) {
-        cachedEscrowAccount = { id: match.id, nuvionBan: match.nuvion_ban };
-        return cachedEscrowAccount;
-      }
-    }
-    throw e;
-  }
+  const acc = await getNuvionAccount(envId);
+  cachedEscrowAccount = { id: acc.id, nuvionBan: acc.nuvion_ban };
+  return cachedEscrowAccount;
 }
 
 // ─── Account Details (Virtual Bank Accounts) ─────────────────────────────────
@@ -322,6 +311,19 @@ export async function listAccountDetails(opts: {
   if (Array.isArray((res as any).account_details)) return (res as any).account_details;
   if (Array.isArray(res)) return res;
   return [];
+}
+
+/** Retrieve account-detail state after an account_details.updated notification. */
+export async function getAccountDetails(
+  accountDetailId: string,
+  entityId?: string
+): Promise<NuvionAccountDetails> {
+  const res = await nuvionRequest<{ account_detail?: NuvionAccountDetails } | NuvionAccountDetails>({
+    method: 'GET',
+    path: `/account-details/${encodeURIComponent(accountDetailId)}`,
+    ...(entityId ? { params: { entity_id: entityId } } : {}),
+  });
+  return (res as any).account_detail ?? (res as NuvionAccountDetails);
 }
 
 /**

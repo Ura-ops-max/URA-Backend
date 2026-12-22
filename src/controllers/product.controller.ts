@@ -2,7 +2,6 @@ import { Request, Response } from 'express';
 import { asyncHandler } from '@/middleware/errorHandler';
 import { Product, VISIBLE_PRODUCT } from '@/models/product-model';
 import { Business } from '@/models/business-model';
-import { User } from '@/models/user-model';
 import { Wishlist } from '@/models/wishlist-model';
 import { Types } from 'mongoose';
 import { trackEvent } from '@/services/track-event.service';
@@ -113,18 +112,6 @@ export const createProduct = asyncHandler(async (req: Request, res: Response): P
     maxDelivery,
     deliveryTimeline,
   } = req.body;
-
-  // Same rule as before: the seller needs a payment profile to list products.
-  // Checked first, so no product is created and then deleted.
-  const user = await User.findById(userId).select('nuvionAccountId');
-  if (!user?.nuvionAccountId) {
-    res.status(403).json({
-      success: false,
-      code: 'NUVION_SETUP_REQUIRED',
-      message: 'Payment profile required to list products. Please complete your Nuvion setup.',
-    });
-    return;
-  }
 
   // The seller's Buyer-Protected settings are saved on the product; each order
   // creates its own escrow at checkout (no escrow is created here).

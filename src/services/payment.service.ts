@@ -9,12 +9,10 @@ import {
   getNuvionAccount,
   getPlatformEscrowAccount,
   listAccountDetails,
-  listTransfers,
   toMinorUnits,
 } from '@/services/nuvion.service';
 import {
   PersistentBankDetails,
-  applyInflowToOrder,
   enqueueRelease,
   ensurePlatformEscrowBankDetails,
   ensureUserNuvionAccount,
@@ -80,7 +78,7 @@ export interface StartPaymentResult {
   reference: string;
   amountToPay: number;
   breakdown: PaymentBreakdown;
-  customerId: string;
+  customerId?: string;
   paymentType: 'normal' | 'protected';
   bankTransfer: BankTransferDetails;
 }
@@ -95,9 +93,9 @@ export async function startPayment(orderId: string, userId: string): Promise<Sta
     throw fail(409, 'This order can no longer be paid');
   }
 
+  // An existing wallet may be offered for payment. This lookup never creates
+  // a Nuvion account for a shopper who has not activated one.
   const buyer = await ensureUserNuvionAccount(userId);
-  if (!buyer) throw fail(422, 'Payment profile required', 'NUVION_PROFILE_REQUIRED');
-
   const paymentType = order.paymentType === 'normal' ? 'normal' : 'protected';
 
   // Phase 1 persistent accounts:
@@ -140,7 +138,7 @@ export async function startPayment(orderId: string, userId: string): Promise<Sta
     reference: String(order._id),
     amountToPay: order.totalAmount,
     breakdown: breakdownFor(order),
-    customerId: buyer.accountId,
+    ...(buyer ? { customerId: buyer.accountId } : {}),
     paymentType,
     bankTransfer: {
       accountNumber: target.accountNumber,
@@ -187,30 +185,9 @@ export async function getPaymentStatus(orderId: string, userId: string) {
         }
       }
 
-      const { transfers } = await listTransfers({
-        ...(order.nuvionCollectionAccountId ? { accountId: order.nuvionCollectionAccountId } : {}),
-        type: 'inflow',
-        limit: 15,
-      });
-      // Only consider inflows that haven't already been claimed by another order.
-      const candidateIds = transfers.map(t => t.id);
-      const alreadyClaimed = await Order.find({
-        nuvionInflowTransferId: { $in: candidateIds },
-        _id: { $ne: order._id },
-      })
-        .select('nuvionInflowTransferId')
-        .lean();
-      const claimedSet = new Set(alreadyClaimed.map(o => o.nuvionInflowTransferId));
-
-      const paidTx = transfers.find(
-        t =>
-          t.status === 'successful' &&
-          !claimedSet.has(t.id) &&
-          Math.abs(fromMinorUnits(t.amount) - order.totalAmount) <= 0.01
-      );
-      if (paidTx) {
-        order = await applyInflowToOrder(order, paidTx);
-      }
+      // This endpoint only refreshes status/details. It must never allocate a
+      // shared-account credit by amount or recency. The webhook worker and the
+      // audited operations matcher require an unambiguous provider reference.
     } catch (e) {
       console.warn(`[payment-status] Nuvion check failed for ${key}:`, (e as Error).message);
     }
@@ -244,7 +221,7 @@ export async function payFromWallet(orderId: string, userId: string) {
   }
 
   const buyer = await ensureUserNuvionAccount(userId);
-  if (!buyer) throw fail(422, 'Payment profile required', 'NUVION_PROFILE_REQUIRED');
+  if (!buyer) throw fail(422, 'Activate your URA wallet before paying from it.', 'WALLET_NOT_ACTIVE');
 
   const seller = await sellerNuvionAccount(order);
   if (!seller) throw fail(422, 'This shop cannot take payments yet.', 'PRODUCT_NOT_AVAILABLE');

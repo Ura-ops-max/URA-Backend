@@ -4,7 +4,6 @@ import Cart from '@/models/cart-model';
 import { User } from '@/models/user-model';
 import { Business } from '@/models/business-model';
 import { trackEvent } from '@/services/track-event.service';
-import { getOrCreateUserNuvionAccount } from '@/services/nuvion.service';
 import {
   createDeliveryOrder,
   isFezConfigured,
@@ -61,9 +60,6 @@ export interface CheckoutResult {
   };
 }
 
-/** Payluk's minimum escrow amount (docs: Create escrow). */
-export const MIN_ORDER_AMOUNT = 1000;
-
 export async function checkoutFromCart(
   userId: string,
   shippingAddress: ShippingAddress,
@@ -86,14 +82,6 @@ export async function checkoutFromCart(
   // normal: released to the seller as soon as it's paid.
   // protected: held until the buyer confirms.
   const paymentType: PaymentType = delivery?.paymentType === 'normal' ? 'normal' : 'protected';
-  const buyer = await User.findById(userId);
-  if (!buyer?.nuvionAccountId) {
-    const err: any = new Error('Payment profile required');
-    err.code = 'NUVION_PROFILE_REQUIRED';
-    err.status = 422;
-    throw err;
-  }
-
   const cart = await Cart.findOne({ user: userId }).populate('items.product');
   if (!cart || cart.items.length === 0) {
     const err: any = new Error('Cart is empty');
@@ -146,16 +134,6 @@ export async function checkoutFromCart(
 
   const firstProduct: any = cart.items[0].product;
 
-  // Every Payluk payment is an escrow, and an escrow must be at least ₦1,000.
-  if (totalAmount < MIN_ORDER_AMOUNT) {
-    const err: any = new Error(
-      `The minimum order is ₦${MIN_ORDER_AMOUNT.toLocaleString('en-NG')}. Please add more items.`
-    );
-    err.code = 'MIN_ORDER_AMOUNT';
-    err.status = 400;
-    throw err;
-  }
-
   // Price delivery on the server — never trust a fee from the browser.
   // The buyer's chosen courier; without one, Chowdeck for same-city routes it
   // serves, otherwise Fez (courier.service).
@@ -206,33 +184,6 @@ export async function checkoutFromCart(
   const platformFeePct = Math.max(0, Number(process.env.PLATFORM_FEE_PERCENT) || 0);
   const platformFee = Math.round((totalAmount * platformFeePct) / 100);
   const grandTotal = totalAmount + deliveryFee + platformFee; // excl. Payluk's own fee
-
-  // The seller needs a Nuvion account to receive the money. If they never
-  // onboarded, create one now so they don't block the buyer.
-  const sellerBusiness = await Business.findById(firstProduct.business).lean();
-  const seller = sellerBusiness ? await User.findById((sellerBusiness as any).owner) : null;
-  if (!seller) {
-    const err: any = new Error('This product is not available for purchase yet.');
-    err.code = 'PRODUCT_NOT_AVAILABLE';
-    err.status = 422;
-    throw err;
-  }
-  if (!seller.nuvionAccountId) {
-    try {
-      const acc = await getOrCreateUserNuvionAccount(String(seller._id));
-      await User.updateOne(
-        { _id: seller._id },
-        { $set: { nuvionAccountId: acc.id, nuvionBan: acc.nuvion_ban } }
-      );
-      console.log(`✅ [checkout] created Nuvion account for seller ${seller._id}`);
-    } catch (e) {
-      console.error('[checkout] seller Nuvion account creation failed:', (e as Error).message);
-      const err: any = new Error('This product is not available for purchase yet.');
-      err.code = 'PRODUCT_NOT_AVAILABLE';
-      err.status = 422;
-      throw err;
-    }
-  }
 
   // A buyer retrying checkout shouldn't hold the same stock twice: release any
   // hold from their earlier unpaid attempts first.

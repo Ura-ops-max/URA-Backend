@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import Order from '@/models/order-model';
 import { ProviderEvent } from '@/models/provider-event-model';
 import { INuvionJob, NuvionJob } from '@/models/nuvion-job-model';
-import { NuvionError, fromMinorUnits, getTransfer } from '@/services/nuvion.service';
+import { NuvionError, fromMinorUnits, getAccountDetails, getTransfer, nuvionEnvironment } from '@/services/nuvion.service';
 import {
   applyInflowToOrder,
   findOrderForInflow,
@@ -16,6 +16,62 @@ import { applyFlutterwavePayment } from '@/services/flutterwave-payment.service'
 const POLL_MS = 3_000;
 const LOCK_MS = 5 * 60_000;
 const MAX_JOBS_PER_TICK = 5;
+
+/** An authenticated event is a lookup hint; only a matching authoritative transfer is payable. */
+export function isVerifiedNuvionInflow(
+  event: { id?: unknown; account_id?: unknown; entity_id?: unknown },
+  transfer: {
+    id?: unknown;
+    account_id?: unknown;
+    entity_id?: unknown;
+    amount?: unknown;
+    currency?: unknown;
+    status?: unknown;
+    type?: unknown;
+  }
+): boolean {
+  const eventId = String(event.id || '');
+  const accountId = String(event.account_id || '');
+  const entityId = event.entity_id ? String(event.entity_id) : '';
+  const amount = Number(transfer.amount);
+  return Boolean(
+    eventId && accountId && entityId &&
+    String(transfer.id || '') === eventId &&
+    String(transfer.account_id || '') === accountId &&
+    String(transfer.entity_id || '') === entityId &&
+    transfer.status === 'successful' &&
+    transfer.type === 'inflow' &&
+    transfer.currency === 'NGN' &&
+    Number.isSafeInteger(amount) && amount > 0
+  );
+}
+
+export function isShareableNuvionNgnDetails(
+  event: { id?: unknown; account_id?: unknown; entity_id?: unknown },
+  details: {
+    id?: unknown;
+    account_id?: unknown;
+    entity_id?: unknown;
+    status?: unknown;
+    asset_type?: unknown;
+    currency?: unknown;
+    account_number?: unknown;
+  }
+): boolean {
+  const detailId = String(event.id || '');
+  const accountId = String(event.account_id || '');
+  const entityId = String(event.entity_id || '');
+  return Boolean(
+    detailId && accountId && entityId &&
+    String(details.id || '') === detailId &&
+    String(details.account_id || '') === accountId &&
+    String(details.entity_id || '') === entityId &&
+    details.status === 'active' &&
+    details.asset_type === 'fiat' &&
+    details.currency === 'NGN' &&
+    typeof details.account_number === 'string' && details.account_number.length > 0
+  );
+}
 
 export const retryDelayMs = (attempt: number) =>
   Math.min(30 * 60_000, 30_000 * 2 ** Math.max(0, attempt - 1));
@@ -61,15 +117,30 @@ export async function runWebhook(job: INuvionJob): Promise<void> {
     if (!transferId || !accountId) throw new Skip('inflow missing id or account_id');
 
     // Confirm state directly with Nuvion per webhook best practices.
-    const verified = await getTransfer(transferId);
+    const eventEntityId = data.entity_id ? String(data.entity_id) : undefined;
+    const verified = await getTransfer(transferId, eventEntityId);
+    if (!isVerifiedNuvionInflow(data, verified)) {
+      const environment = nuvionEnvironment();
+      await ProviderEvent.updateOne(
+        { provider: 'nuvion', environment, financialTransactionId: transferId },
+        { $setOnInsert: {
+          provider: 'nuvion', environment, financialTransactionId: transferId,
+          providerReference: typeof verified.unique_reference === 'string' ? verified.unique_reference : undefined,
+          providerEntityId: typeof verified.entity_id === 'string' ? verified.entity_id : undefined,
+          eventType: 'inflows.completed', state: 'review',
+          payloadDigest: crypto.createHash('sha256').update(`${transferId}:${verified.account_id}:${verified.amount}:${verified.currency}:${verified.status}:${verified.type}`).digest('hex'),
+        } },
+        { upsert: true }
+      );
+      throw new Skip(`Nuvion inflow ${transferId} does not match the authoritative successful NGN account credit`);
+    }
     const amountNaira = fromMinorUnits(verified.amount);
     const providerOrderId = typeof verified.meta?.orderId === 'string' ? verified.meta.orderId : undefined;
     const order = await findOrderForInflow(accountId, transferId, amountNaira, providerOrderId);
     if (!order) {
       // Keep the verified credit visible for review. Never pick a public order
       // by amount or timestamp when a merchant account is reused by shoppers.
-      const baseUrl = process.env.NUVION_BASE_URL || (process.env.NODE_ENV === 'production' ? 'https://api.nuvion.co' : 'https://api.nuvion.dev');
-      const environment = new URL(baseUrl).hostname === 'api.nuvion.co' ? 'production' : 'sandbox';
+      const environment = nuvionEnvironment();
       await ProviderEvent.updateOne(
         { provider: 'nuvion', environment, financialTransactionId: transferId },
         { $setOnInsert: {
@@ -87,13 +158,19 @@ export async function runWebhook(job: INuvionJob): Promise<void> {
   }
 
   if (event === 'account_details.updated') {
+    const detailId = data.id ? String(data.id) : '';
     const accountId = data.account_id ? String(data.account_id) : '';
-    if (!accountId || data.status !== 'active' || !data.account_number) {
+    const eventEntityId = data.entity_id ? String(data.entity_id) : undefined;
+    if (!detailId || !accountId || data.status !== 'active') {
       throw new Skip('account_details not active');
     }
-    const accountNumber = String(data.account_number);
-    const bankName = String(data.issuer?.name || data.issuer?.short_name || 'Nuvion Bank');
-    const accountName = String(data.beneficiary_name || data.name || 'URA Marketplace');
+    const details = await getAccountDetails(detailId, eventEntityId);
+    if (!isShareableNuvionNgnDetails(data, details)) {
+      throw new Skip(`Nuvion account details ${detailId} are not ready for NGN collection`);
+    }
+    const accountNumber = details.account_number;
+    const bankName = String(details.issuer?.name || details.issuer?.short_name || 'Nuvion Bank');
+    const accountName = String(details.beneficiary_name || details.name || 'URA Marketplace');
 
     // Update persistent user record if this account belongs to a user.
     await User.updateOne(

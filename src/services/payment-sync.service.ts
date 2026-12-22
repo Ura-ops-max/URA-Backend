@@ -11,7 +11,6 @@ import {
   fromMinorUnits,
   getNuvionAccount,
   getOrCreateAccountDetails,
-  getOrCreateUserNuvionAccount,
   getPlatformEscrowAccount,
   listAccountDetails,
   toMinorUnits,
@@ -70,12 +69,9 @@ export async function ensureUserNuvionAccount(
     return { accountId: u.nuvionAccountId, nuvionBan: u.nuvionBan, name };
   }
 
-  const acc = await getOrCreateUserNuvionAccount(String(userId));
-  await User.updateOne(
-    { _id: userId },
-    { $set: { nuvionAccountId: acc.id, nuvionBan: acc.nuvion_ban } }
-  );
-  return { accountId: acc.id, nuvionBan: acc.nuvion_ban, name };
+  // User/customer activity must never provision a financial account. A mapping
+  // is written only by an approved, explicit merchant or wallet setup flow.
+  return null;
 }
 
 /**
