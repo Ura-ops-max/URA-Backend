@@ -103,6 +103,26 @@ describe('Nuvion merchant business adapters', () => {
     );
   });
 
+  it('accepts Nuvion business categories returned as a top-level data array', async () => {
+    process.env.NUVION_ENV = 'production';
+    process.env.NUVION_LIVE_SECRET_KEY = 'live-fixture';
+    global.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          status: 'success',
+          message: 'Business categories retrieved successfully',
+          data: [{ code: 'food_and_beverage', name: 'Food and Beverage' }],
+        }),
+        { status: 200 }
+      )) as any;
+    jest.resetModules();
+    const nuvion = require('@/services/nuvion.service');
+
+    await expect(nuvion.listNuvionBusinessCategories()).resolves.toEqual([
+      { code: 'food_and_beverage', name: 'Food and Beverage' },
+    ]);
+  });
+
   it('sends one child-entity book-transfer commission request with the saved unique reference', async () => {
     process.env.NUVION_ENV = 'sandbox';
     process.env.NUVION_SANDBOX_SECRET_KEY = 'sandbox-fixture';

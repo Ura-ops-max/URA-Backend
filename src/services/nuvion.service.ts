@@ -330,7 +330,11 @@ export async function listNuvionBusinessCategories(
     path: '/business-categories',
     ...(parentCode ? { params: { parent_code: parentCode } } : {}),
   });
-  const rows = Array.isArray(response?.categories)
+  // NuvionClient unwraps the provider's top-level `data` field. The current
+  // /business-categories response therefore arrives here as a bare array.
+  const rows = Array.isArray(response)
+    ? response
+    : Array.isArray(response?.categories)
     ? response.categories
     : Array.isArray(response?.data?.categories)
       ? response.data.categories
