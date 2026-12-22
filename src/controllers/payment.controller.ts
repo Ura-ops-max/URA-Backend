@@ -3,6 +3,7 @@ import { getAuthUserId } from '@/utils/request.utils';
 import { NuvionError } from '@/services/nuvion.service';
 import * as payments from '@/services/payment.service';
 import * as wallet from '@/services/wallet.service';
+import { isFinancialFeatureEnabled } from '@/services/financial-flags.service';
 import { User } from '@/models/user-model';
 
 /** Turn service and Nuvion errors into plain answers for the app. */
@@ -275,6 +276,13 @@ export const verifyAccount = async (req: Request, res: Response) => {
 };
 
 export const startWithdrawal = async (req: Request, res: Response) => {
+  if (!isFinancialFeatureEnabled('withdrawals')) {
+    return res.status(503).json({
+      success: false,
+      code: 'WITHDRAWALS_DISABLED',
+      message: 'Withdrawals are currently unavailable.',
+    });
+  }
   const ids = await customerIdOf(req, res);
   if (!ids) return;
   const b = req.body ?? {};
@@ -303,6 +311,13 @@ export const startWithdrawal = async (req: Request, res: Response) => {
 };
 
 export const confirmWithdrawal = async (req: Request, res: Response) => {
+  if (!isFinancialFeatureEnabled('withdrawals')) {
+    return res.status(503).json({
+      success: false,
+      code: 'WITHDRAWALS_DISABLED',
+      message: 'Withdrawals are currently unavailable.',
+    });
+  }
   const ids = await customerIdOf(req, res);
   if (!ids) return;
   const reference = String(req.body?.reference ?? '').trim();

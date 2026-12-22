@@ -61,6 +61,13 @@ export const uploadLocal = createUploadMiddleware(localStorage);
 // Memory storage upload (for cloud uploads)
 export const uploadMemory = createUploadMiddleware(memoryStorage);
 
+/** In-memory provider KYC forwarding; capped separately from ordinary image uploads. */
+export const uploadFinancialDocuments = multer({
+  storage: memoryStorage,
+  fileFilter,
+  limits: { fileSize: config.upload.maxFileSize, files: 10, fields: 20 },
+});
+
 // Specific upload configurations
 export const uploadSingle = (fieldName: string, useMemory: boolean = false): RequestHandler => {
   const upload = useMemory ? uploadMemory : uploadLocal;

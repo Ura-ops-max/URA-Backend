@@ -9,6 +9,7 @@
     "start": "node dist/app.js",
     "start:prod": "NODE_ENV=production node dist/app.js",
     "payments:migrate-indexes": "bun run src/scripts/migrate-payment-routing-indexes.ts",
+    "worker:commissions": "node -r module-alias/register dist/workers/commission-worker.js",
     "test": "jest",
     "test:watch": "jest --watch",
     "test:coverage": "jest --coverage",

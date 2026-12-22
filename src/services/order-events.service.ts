@@ -6,7 +6,10 @@
  * Used by the Payluk webhook, the buyer's payment-return page, and the seller's
  * "ship / ready for pickup" action, so every path behaves the same way.
  */
+import mongoose from 'mongoose';
 import Order, { IOrder, OrderStatus } from '@/models/order-model';
+import { Commission } from '@/models/commission-model';
+import { NuvionJob } from '@/models/nuvion-job-model';
 import Cart from '@/models/cart-model';
 import { Product } from '@/models/product-model';
 import { User } from '@/models/user-model';
@@ -89,22 +92,83 @@ export async function markOrderPaid(
   orderId: unknown,
   transactionRef: string,
   details?: unknown,
-  provider: 'nuvion' | 'flutterwave' | 'manual' = 'nuvion'
+  provider: 'nuvion' | 'flutterwave' | 'manual' = 'nuvion',
+  commission?: {
+    orderId: mongoose.Types.ObjectId;
+    paymentAttemptId: mongoose.Types.ObjectId;
+    merchantId: mongoose.Types.ObjectId;
+    reference: string;
+    amountMinor: number;
+    grossAmountMinor: number;
+    expectedNetMinor: number;
+    feeBps: number;
+    currency: 'NGN';
+    provider: 'nuvion';
+    environment: 'sandbox' | 'production';
+    status: 'queued' | 'held';
+    consentVersion: string;
+    consentOwner: mongoose.Types.ObjectId;
+    consentAt: Date;
+    treasuryAccountId: string;
+    merchantAccountId: string;
+    merchantEntityId: string;
+    grossReference: string;
+  }
 ): Promise<IOrder | null> {
-  const order = await Order.findOneAndUpdate(
-    { _id: orderId, paymentStatus: 'pending' },
-    {
-      $set: {
-        paymentStatus: 'paid',
-        status: OrderStatus.PROCESSING,
-        fulfilmentStatus: provider === 'manual' ? 'collected' : 'paid',
-        ...(provider === 'flutterwave' ? { settlementStatus: 'pending' } : provider === 'manual' ? { settlementStatus: 'not_applicable' } : {}),
-        paidAt: new Date(),
-        payment: { provider, transactionRef, details },
-      },
+  const paidUpdate = {
+    $set: {
+      paymentStatus: 'paid' as const,
+      status: OrderStatus.PROCESSING,
+      fulfilmentStatus: provider === 'manual' ? ('collected' as const) : ('paid' as const),
+      ...(provider === 'flutterwave'
+        ? { settlementStatus: 'pending' as const }
+        : provider === 'manual'
+          ? { settlementStatus: 'not_applicable' as const }
+          : {}),
+      paidAt: new Date(),
+      payment: { provider, transactionRef, details },
     },
-    { new: true }
-  );
+  };
+  let order: IOrder | null = null;
+  if (commission) {
+    // Paid status, immutable obligation and durable worker job commit together.
+    // MongoDB transactions are required for the Nuvion commercial debit path.
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        order = await Order.findOneAndUpdate(
+          { _id: orderId, paymentStatus: 'pending' },
+          paidUpdate,
+          { new: true, session }
+        );
+        if (!order) return;
+        const [savedCommission] = await Commission.create(
+          [{ ...commission, status: commission.status }],
+          { session }
+        );
+        await NuvionJob.create(
+          [
+            {
+              key: `commission:${commission.reference}`,
+              type: 'commission',
+              status: 'pending',
+              payload: { commissionId: String(savedCommission._id) },
+              attempts: 0,
+              runAt: new Date(),
+              expiresAt: new Date(Date.now() + 5 * 365 * 24 * 60 * 60 * 1000),
+            },
+          ],
+          { session }
+        );
+      });
+    } finally {
+      await session.endSession();
+    }
+  } else {
+    order = await Order.findOneAndUpdate({ _id: orderId, paymentStatus: 'pending' }, paidUpdate, {
+      new: true,
+    });
+  }
   if (!order) return null; // already handled
 
   // Stock held at checkout was already taken off the shelf — keep it that way.
@@ -128,7 +192,10 @@ export async function markOrderPaid(
   }
 
   if (order.user && order.publicCheckout) {
-    await Cart.updateOne({ user: order.user }, { $pull: { items: { product: { $in: order.items.map(item => item.product) } } } });
+    await Cart.updateOne(
+      { user: order.user },
+      { $pull: { items: { product: { $in: order.items.map(item => item.product) } } } }
+    );
   } else if (order.user) {
     await Cart.findOneAndDelete({ user: order.user });
   }
@@ -154,13 +221,17 @@ async function getParties(order: IOrder) {
     ? await User.findById(business.owner).select('firstName lastName email')
     : null;
   return {
-    buyer: buyer || (order.guest ? {
-      _id: undefined,
-      firstName: order.guest.firstName || 'Guest',
-      lastName: order.guest.lastName || 'shopper',
-      email: order.guest.email,
-      phone: order.guest.phone,
-    } : null),
+    buyer:
+      buyer ||
+      (order.guest
+        ? {
+            _id: undefined,
+            firstName: order.guest.firstName || 'Guest',
+            lastName: order.guest.lastName || 'shopper',
+            email: order.guest.email,
+            phone: order.guest.phone,
+          }
+        : null),
     signedInBuyer: buyer,
     business,
     seller,
@@ -199,12 +270,24 @@ export async function notifyOrderEvent(
 
   const copy: Record<OrderEvent, { buyer?: [string, string]; seller?: [string, string] }> = {
     PURCHASE_REQUESTED: {
-      buyer: ['Purchase request sent', `Your request ${order.orderNumber} was sent to ${shopName}. No payment has been taken.`],
-      seller: ['New purchase request', `${buyerName} requested ${orderItemsSummary(order.items)} (${total}) on order ${order.orderNumber}. No payment has been taken. Contact the customer after confirming availability and payment setup.`],
+      buyer: [
+        'Purchase request sent',
+        `Your request ${order.orderNumber} was sent to ${shopName}. No payment has been taken.`,
+      ],
+      seller: [
+        'New purchase request',
+        `${buyerName} requested ${orderItemsSummary(order.items)} (${total}) on order ${order.orderNumber}. No payment has been taken. Contact the customer after confirming availability and payment setup.`,
+      ],
     },
     RESERVED: {
-      buyer: ['Pickup reserved', `Your order ${order.orderNumber} is reserved for pickup. Payment has not been received.`],
-      seller: ['Unpaid pickup reservation', `${buyerName} reserved order ${order.orderNumber}. Collect payment at pickup; this is not a paid order.`],
+      buyer: [
+        'Pickup reserved',
+        `Your order ${order.orderNumber} is reserved for pickup. Payment has not been received.`,
+      ],
+      seller: [
+        'Unpaid pickup reservation',
+        `${buyerName} reserved order ${order.orderNumber}. Collect payment at pickup; this is not a paid order.`,
+      ],
     },
     PAID: isNormal
       ? {
@@ -381,8 +464,14 @@ export async function notifyOrderEvent(
   };
   if (event === 'PAID' && order.payment?.provider === 'manual') {
     copy.PAID = {
-      buyer: ['Pickup payment recorded', `The store recorded your payment for order ${order.orderNumber} (${total}).`],
-      seller: [`Pickup order collected ${order.orderNumber}`, `Payment was recorded in store for ${total}.`],
+      buyer: [
+        'Pickup payment recorded',
+        `The store recorded your payment for order ${order.orderNumber} (${total}).`,
+      ],
+      seller: [
+        `Pickup order collected ${order.orderNumber}`,
+        `Payment was recorded in store for ${total}.`,
+      ],
     };
   }
 

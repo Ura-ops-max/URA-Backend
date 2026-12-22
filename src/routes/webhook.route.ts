@@ -11,7 +11,7 @@
  */
 import express from 'express';
 import crypto from 'crypto';
-import { NuvionWebhookEvent } from '@/models/nuvion-webhook-event-model';
+import { ProviderWebhookEvent } from '@/models/nuvion-webhook-event-model';
 import { NuvionJob } from '@/models/nuvion-job-model';
 import { applyChowdeckEvent, verifyChowdeckSignature } from '@/services/chowdeck-webhook.service';
 import { parseChowdeckEvent } from '@/services/courier.service';
@@ -20,6 +20,7 @@ import { getNuvionWebhookSecret, nuvionEnvironment } from '@/services/nuvion.ser
 const router = express.Router();
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const NUVION_MAX_CLOCK_SKEW_MS = 10 * 60 * 1000;
 
 function safeEqualText(received: string, expected: string): boolean {
   if (!received || !expected) return false;
@@ -30,7 +31,18 @@ function safeEqualText(received: string, expected: string): boolean {
 
 /** Flutterwave uses the configured secret hash in `verif-hash` (not HMAC). */
 router.post('/flutterwave', async (req, res) => {
-  const secret = (process.env.FLUTTERWAVE_WEBHOOK_SECRET_HASH || '').trim();
+  const environment = ['production', 'live'].includes(
+    String(process.env.FLUTTERWAVE_ENVIRONMENT || process.env.FLW_ENVIRONMENT || '').toLowerCase()
+  )
+    ? 'production'
+    : 'sandbox';
+  const environmentSecret =
+    environment === 'production'
+      ? process.env.FLW_LIVE_WEBHOOK_SECRET
+      : process.env.FLW_SANDBOX_WEBHOOK_SECRET;
+  const secret = String(
+    environmentSecret || process.env.FLUTTERWAVE_WEBHOOK_SECRET_HASH || ''
+  ).trim();
   const signature = String(req.headers['verif-hash'] || '');
   if (!secret || !safeEqualText(signature, secret)) {
     return res.status(401).json({ ok: false, message: 'Invalid signature' });
@@ -40,11 +52,25 @@ router.post('/flutterwave', async (req, res) => {
   const data = req.body?.data || {};
   const transactionId = data?.id == null ? '' : String(data.id);
   const txRef = typeof data?.tx_ref === 'string' ? data.tx_ref : '';
-  const environment = process.env.FLUTTERWAVE_ENVIRONMENT === 'production' ? 'production' : 'sandbox';
   const key = transactionId
-    ? `flutterwave:${environment}:${transactionId}`
-    : `flutterwave:${crypto.createHash('sha256').update(JSON.stringify(req.body)).digest('hex')}`;
+    ? `${environment}:flutterwave:${transactionId}:${String(event).slice(0, 60)}`
+    : `${environment}:flutterwave:${crypto.createHash('sha256').update(JSON.stringify(req.body)).digest('hex')}`;
 
+  try {
+    await ProviderWebhookEvent.create({
+      provider: 'flutterwave',
+      environment,
+      key,
+      event,
+      resourceId: transactionId || undefined,
+      reference: txRef || undefined,
+    });
+  } catch (error: any) {
+    if (error?.code !== 11000) {
+      console.error('[webhook] could not persist Flutterwave event');
+      return res.status(500).json({ ok: false });
+    }
+  }
   try {
     await NuvionJob.create({
       key,
@@ -82,15 +108,31 @@ export function verifyNuvionSignature(
     .createHmac('sha256', secret)
     .update(`${timestamp}.${rawBody.toString('utf8')}`)
     .digest('hex');
-  return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(signature.toLowerCase(), 'hex'));
+  return crypto.timingSafeEqual(
+    Buffer.from(expected, 'hex'),
+    Buffer.from(signature.toLowerCase(), 'hex')
+  );
 }
 
-const HANDLED_NUVION_EVENTS = /^(inflows\.completed|outflows\.(completed|failed|cancelled)|funding_sessions\.updated|account_details\.updated)$/;
+/** Nuvion timestamps are ISO-8601 UTC. Reject replayed and future-dated deliveries. */
+export function isFreshNuvionTimestamp(timestamp: string, now = Date.now()): boolean {
+  const parsed = Date.parse(timestamp);
+  return (
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(timestamp) &&
+    Number.isFinite(parsed) &&
+    Math.abs(now - parsed) <= NUVION_MAX_CLOCK_SKEW_MS
+  );
+}
+
+const HANDLED_NUVION_EVENTS =
+  /^(entities\.updated|inflows\.completed|outflows\.(created|completed|failed|cancelled)|funding_sessions\.updated|account_details\.updated)$/;
 
 router.post('/nuvion', async (req, res) => {
   const secret = getNuvionWebhookSecret();
   if (!secret) {
-    console.error(`[webhook] NUVION_${nuvionEnvironment().toUpperCase()}_WEBHOOK_SECRET is not set; cannot verify Nuvion webhooks`);
+    console.error(
+      `[webhook] NUVION_${nuvionEnvironment().toUpperCase()}_WEBHOOK_SECRET is not set; cannot verify Nuvion webhooks`
+    );
     return res.status(500).json({ ok: false });
   }
 
@@ -103,47 +145,92 @@ router.post('/nuvion', async (req, res) => {
     return res.status(401).json({ ok: false, message: 'Invalid signature' });
   }
 
+  if (!isFreshNuvionTimestamp(timestamp)) {
+    return res.status(401).json({ ok: false, message: 'Expired webhook signature' });
+  }
+
   const event = String(req.body?.event || '');
+  if (
+    !event ||
+    !req.body?.data ||
+    typeof req.body.data !== 'object' ||
+    Array.isArray(req.body.data)
+  ) {
+    return res.status(400).json({ ok: false, message: 'Invalid event envelope' });
+  }
   const data = (req.body?.data || {}) as Record<string, any>;
   const resourceId = data.id ? String(data.id) : undefined;
-  const key = eventId || (resourceId ? `${event}:${resourceId}` : '');
-
-  console.log(
-    `[webhook] nuvion ${event} id=${resourceId ?? '-'} account=${data.account_id ?? '-'} ref=${data.unique_reference ?? '-'} status=${data.status ?? '-'}`
-  );
+  const environment = nuvionEnvironment();
+  const key = eventId
+    ? `${environment}:nuvion:${eventId}`
+    : resourceId
+      ? `${environment}:nuvion:${event}:${resourceId}`
+      : '';
 
   if (!key || !HANDLED_NUVION_EVENTS.test(event)) {
     return res.status(200).json({ ok: true, ignored: true });
   }
 
   try {
-    await NuvionWebhookEvent.create({
+    await ProviderWebhookEvent.create({
+      provider: 'nuvion',
+      environment,
       key,
       event,
       eventId: eventId || undefined,
       resourceId,
       accountId: data.account_id ? String(data.account_id) : undefined,
+      entityId: data.entity_id ? String(data.entity_id) : undefined,
       reference: data.unique_reference ? String(data.unique_reference) : undefined,
       status: data.status ? String(data.status) : undefined,
     });
   } catch (e: any) {
-    if (e?.code === 11000) return res.status(200).json({ ok: true, duplicate: true });
-    console.error('[webhook] could not record Nuvion event:', e?.message);
-    return res.status(500).json({ ok: false });
+    if (e?.code !== 11000) {
+      console.error('[webhook] could not record Nuvion event');
+      return res.status(500).json({ ok: false });
+    }
   }
 
   try {
     const now = new Date();
-    await NuvionJob.create({
-      key: `webhook:${key}`,
-      type: 'webhook',
-      status: 'pending',
-      payload: { event, data },
-      runAt: now,
-      expiresAt: new Date(now.getTime() + DAY_MS),
-    });
+    // Upsert repairs an event whose inbox row committed but whose job write
+    // failed. A redelivery therefore remains safe and never drops work.
+    await NuvionJob.updateOne(
+      { key: `webhook:${key}` },
+      {
+        $setOnInsert: {
+          key: `webhook:${key}`,
+          type: 'webhook',
+          status: 'pending',
+          payload: {
+            provider: 'nuvion',
+            event,
+            data: {
+              ...(data.id ? { id: String(data.id) } : {}),
+              ...(data.account_id ? { account_id: String(data.account_id) } : {}),
+              ...(data.entity_id ? { entity_id: String(data.entity_id) } : {}),
+              ...(data.unique_reference ? { unique_reference: String(data.unique_reference) } : {}),
+              ...(Number.isSafeInteger(Number(data.amount)) ? { amount: Number(data.amount) } : {}),
+              ...(data.currency ? { currency: String(data.currency) } : {}),
+              ...(data.status ? { status: String(data.status) } : {}),
+              ...(data.type ? { type: String(data.type) } : {}),
+              ...(typeof data.meta?.orderId === 'string'
+                ? { meta: { orderId: data.meta.orderId } }
+                : {}),
+              ...(data.status_reason
+                ? { status_reason: String(data.status_reason).slice(0, 120) }
+                : {}),
+            },
+          },
+          runAt: now,
+          expiresAt: new Date(now.getTime() + DAY_MS),
+        },
+      },
+      { upsert: true }
+    );
   } catch (e: any) {
-    if (e?.code !== 11000) console.error('[webhook] could not queue Nuvion event:', e?.message);
+    console.error('[webhook] could not queue Nuvion event');
+    return res.status(503).json({ ok: false });
   }
 
   return res.status(200).json({ ok: true });

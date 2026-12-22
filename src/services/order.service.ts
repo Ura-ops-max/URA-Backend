@@ -5,6 +5,13 @@ import { User } from '@/models/user-model';
 import { Business } from '@/models/business-model';
 import { trackEvent } from '@/services/track-event.service';
 import {
+  calculateFeeMinor,
+  configuredPlatformFeeBps,
+  fromMinorUnits,
+  toMinorUnits,
+} from '@/utils/money';
+import { effectivePlatformFeeBps } from '@/services/financial-flags.service';
+import {
   createDeliveryOrder,
   isFezConfigured,
   type CreateDeliveryInput,
@@ -181,8 +188,11 @@ export async function checkoutFromCart(
   // The escrow (created when the buyer pays, see payment.service) holds ONLY the
   // goods: that is the seller's payout. Delivery + URA's platform charge go in
   // the escrow's additionalFee, which Payluk pays to URA's merchant wallet.
-  const platformFeePct = Math.max(0, Number(process.env.PLATFORM_FEE_PERCENT) || 0);
-  const platformFee = Math.round((totalAmount * platformFeePct) / 100);
+  const platformFeeBps = effectivePlatformFeeBps(configuredPlatformFeeBps());
+  const platformFee = fromMinorUnits(
+    calculateFeeMinor(toMinorUnits(totalAmount, 'NGN'), platformFeeBps),
+    'NGN'
+  );
   const grandTotal = totalAmount + deliveryFee + platformFee; // excl. Payluk's own fee
 
   // A buyer retrying checkout shouldn't hold the same stock twice: release any

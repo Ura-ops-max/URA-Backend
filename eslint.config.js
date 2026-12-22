@@ -36,6 +36,11 @@ module.exports = [
         clearInterval: 'readonly',
         setImmediate: 'readonly',
         clearImmediate: 'readonly',
+        URL: 'readonly',
+        URLSearchParams: 'readonly',
+        AbortController: 'readonly',
+        fetch: 'readonly',
+        RequestInit: 'readonly',
         // Express globals
         Express: 'readonly',
         // Jest globals

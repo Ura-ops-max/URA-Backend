@@ -43,6 +43,7 @@ const envSchema = Joi.object({
 
   // App
   APP_URL: Joi.string().uri().default('http://localhost:8000'),
+  URA_PUBLIC_STORE_BASE_URL: Joi.string().uri().default('https://ura.com.ng'),
 
   // Email (Mailtrap for development/testing)
   MAILTRAP_TOKEN: Joi.string().optional(),
@@ -68,6 +69,44 @@ const envSchema = Joi.object({
   // File Upload
   MAX_FILE_SIZE: Joi.number().positive().default(5242880), // 5MB
   ALLOWED_FILE_TYPES: Joi.string().default('image/jpeg,image/png,image/gif,application/pdf'),
+
+  // Nuvion provider environments stay separate; values are never returned to clients.
+  NUVION_ENV: Joi.string().valid('sandbox', 'live', 'production').default('sandbox'),
+  NUVION_SANDBOX_BASE_URL: Joi.string().uri().default('https://api.nuvion.dev'),
+  NUVION_SANDBOX_SECRET_KEY: Joi.string().allow('').default(''),
+  NUVION_SANDBOX_WEBHOOK_SECRET: Joi.string().allow('').default(''),
+  NUVION_LIVE_BASE_URL: Joi.string().uri().default('https://api.nuvion.co'),
+  NUVION_LIVE_SECRET_KEY: Joi.string().allow('').default(''),
+  NUVION_LIVE_WEBHOOK_SECRET: Joi.string().allow('').default(''),
+  NUVION_TIMEOUT_MS: Joi.number().integer().min(1000).max(60000).default(20000),
+  URA_TREASURY_ACCOUNT_ID: Joi.string().allow('').default(''),
+  URA_TREASURY_LEGAL_NAME: Joi.string().allow('').default(''),
+  URA_TREASURY_ADDRESS_LINE1: Joi.string().allow('').default(''),
+  URA_TREASURY_CITY: Joi.string().allow('').default(''),
+  URA_TREASURY_STATE: Joi.string().allow('').default(''),
+  URA_TREASURY_POSTAL_CODE: Joi.string().allow('').default(''),
+  URA_IDENTITY_HMAC_KEY: Joi.string().allow('').default(''),
+  URA_PLATFORM_FEE_BPS: Joi.number().integer().min(0).max(10000).default(150),
+  URA_COMMISSION_TERMS_VERSION: Joi.string()
+    .trim()
+    .min(1)
+    .max(80)
+    .default('merchant-commission-v1'),
+  NUVION_AUTOMATED_COMMERCIAL_DEBITS_APPROVED: Joi.boolean()
+    .truthy('true')
+    .falsy('false')
+    .default(false),
+  ENABLE_WALLET_ONBOARDING: Joi.boolean().truthy('true').falsy('false').default(false),
+  ENABLE_NUVION_COMPANY_ONBOARDING: Joi.boolean().truthy('true').falsy('false').default(false),
+  ENABLE_PERSONAL_MERCHANT_SALES: Joi.boolean().truthy('true').falsy('false').default(false),
+  ENABLE_NUVION_COLLECTIONS: Joi.boolean().truthy('true').falsy('false').default(false),
+  ENABLE_AUTOMATIC_COMMISSION: Joi.boolean().truthy('true').falsy('false').default(false),
+  ENABLE_WITHDRAWALS: Joi.boolean().truthy('true').falsy('false').default(false),
+  NUVION_NGN_BANK_TRANSFER_FEE_MINOR: Joi.number().integer().min(0).allow('').optional(),
+  ENABLE_INTERNATIONAL_TRANSFERS: Joi.boolean().truthy('true').falsy('false').default(false),
+  NUVION_FX_ALLOWED_ROUTES: Joi.string().allow('').default(''),
+  NUVION_FX_TRANSFER_FEES_MINOR: Joi.string().allow('').default(''),
+  ENABLE_FLUTTERWAVE_COLLECTIONS: Joi.boolean().truthy('true').falsy('false').default(false),
 }).unknown();
 
 const { error, value: envVars } = envSchema.validate(process.env);
@@ -125,6 +164,36 @@ export const config = {
 
   app: {
     url: envVars.APP_URL,
+    publicStoreBaseUrl: envVars.URA_PUBLIC_STORE_BASE_URL,
+  },
+
+  financial: {
+    nuvionEnvironment: envVars.NUVION_ENV,
+    nuvionSandboxBaseUrl: envVars.NUVION_SANDBOX_BASE_URL,
+    nuvionLiveBaseUrl: envVars.NUVION_LIVE_BASE_URL,
+    treasuryAccountId: envVars.URA_TREASURY_ACCOUNT_ID,
+    treasuryLegalName: envVars.URA_TREASURY_LEGAL_NAME,
+    treasuryAddress: {
+      line1: envVars.URA_TREASURY_ADDRESS_LINE1,
+      city: envVars.URA_TREASURY_CITY,
+      state: envVars.URA_TREASURY_STATE,
+      postalCode: envVars.URA_TREASURY_POSTAL_CODE,
+      country: 'NG',
+    },
+    platformFeeBps: envVars.URA_PLATFORM_FEE_BPS,
+    nuvionNgnBankTransferFeeMinor: envVars.NUVION_NGN_BANK_TRANSFER_FEE_MINOR,
+    commissionTermsVersion: envVars.URA_COMMISSION_TERMS_VERSION,
+    nuvionAutomatedCommercialDebitsApproved: envVars.NUVION_AUTOMATED_COMMERCIAL_DEBITS_APPROVED,
+    flags: {
+      walletOnboarding: envVars.ENABLE_WALLET_ONBOARDING,
+      companyOnboarding: envVars.ENABLE_NUVION_COMPANY_ONBOARDING,
+      personalMerchantSales: envVars.ENABLE_PERSONAL_MERCHANT_SALES,
+      nuvionCollections: envVars.ENABLE_NUVION_COLLECTIONS,
+      automaticCommission: envVars.ENABLE_AUTOMATIC_COMMISSION,
+      withdrawals: envVars.ENABLE_WITHDRAWALS,
+      internationalTransfers: envVars.ENABLE_INTERNATIONAL_TRANSFERS,
+      flutterwaveCollections: envVars.ENABLE_FLUTTERWAVE_COLLECTIONS,
+    },
   },
 
   email: {

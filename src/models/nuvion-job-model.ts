@@ -1,6 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
 
-export type NuvionJobType = 'webhook' | 'release';
+export type NuvionJobType = 'webhook' | 'release' | 'commission';
 export type NuvionJobStatus = 'pending' | 'running' | 'done' | 'failed' | 'flagged';
 
 export interface INuvionJob extends Document {
@@ -20,7 +20,7 @@ export interface INuvionJob extends Document {
 const NuvionJobSchema = new Schema<INuvionJob>(
   {
     key: { type: String, required: true, unique: true },
-    type: { type: String, enum: ['webhook', 'release'], required: true },
+    type: { type: String, enum: ['webhook', 'release', 'commission'], required: true },
     status: {
       type: String,
       enum: ['pending', 'running', 'done', 'failed', 'flagged'],
@@ -37,5 +37,6 @@ const NuvionJobSchema = new Schema<INuvionJob>(
 );
 
 NuvionJobSchema.index({ status: 1, runAt: 1 });
+NuvionJobSchema.index({ type: 1, status: 1, runAt: 1, lockedUntil: 1 });
 
 export const NuvionJob = mongoose.model<INuvionJob>('NuvionJob', NuvionJobSchema);

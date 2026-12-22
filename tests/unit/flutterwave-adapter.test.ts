@@ -13,13 +13,18 @@ import {
 const original = { ...process.env };
 
 afterEach(() => {
-  for (const key of ['PUBLIC_CHECKOUT_ENABLED', 'PUBLIC_FLUTTERWAVE_ENABLED', 'FLUTTERWAVE_SETTLEMENT_APPROVED', 'FLUTTERWAVE_SECRET_KEY', 'FLUTTERWAVE_ACCOUNT_ID', 'FLUTTERWAVE_SANDBOX_SECRET_KEY', 'FLUTTERWAVE_PRODUCTION_SECRET_KEY', 'FLUTTERWAVE_SANDBOX_ACCOUNT_ID', 'FLUTTERWAVE_PRODUCTION_ACCOUNT_ID', 'FLUTTERWAVE_ENVIRONMENT', 'FLUTTERWAVE_MERCHANT_SETUP_ENABLED', 'FRONTEND_URL']) {
+  for (const key of ['ENABLE_FLUTTERWAVE_COLLECTIONS', 'PUBLIC_CHECKOUT_ENABLED', 'PUBLIC_FLUTTERWAVE_ENABLED', 'FLUTTERWAVE_SETTLEMENT_APPROVED', 'FLUTTERWAVE_SECRET_KEY', 'FLUTTERWAVE_ACCOUNT_ID', 'FLUTTERWAVE_SANDBOX_SECRET_KEY', 'FLUTTERWAVE_PRODUCTION_SECRET_KEY', 'FLUTTERWAVE_SANDBOX_ACCOUNT_ID', 'FLUTTERWAVE_PRODUCTION_ACCOUNT_ID', 'FLW_SANDBOX_SECRET_KEY', 'FLW_LIVE_SECRET_KEY', 'FLW_SANDBOX_ACCOUNT_ID', 'FLW_LIVE_ACCOUNT_ID', 'FLUTTERWAVE_ENVIRONMENT', 'FLW_ENVIRONMENT', 'FLUTTERWAVE_MERCHANT_SETUP_ENABLED', 'FRONTEND_URL']) {
     if (original[key] === undefined) delete process.env[key];
     else process.env[key] = original[key];
   }
 });
 
 const enableFixture = () => {
+  process.env.FLUTTERWAVE_ENVIRONMENT = 'sandbox';
+  delete process.env.FLW_ENVIRONMENT;
+  delete process.env.FLW_SANDBOX_SECRET_KEY;
+  delete process.env.FLUTTERWAVE_SANDBOX_SECRET_KEY;
+  process.env.ENABLE_FLUTTERWAVE_COLLECTIONS = 'true';
   process.env.PUBLIC_CHECKOUT_ENABLED = 'true';
   process.env.PUBLIC_FLUTTERWAVE_ENABLED = 'true';
   process.env.FLUTTERWAVE_SETTLEMENT_APPROVED = 'true';
@@ -30,6 +35,10 @@ const enableFixture = () => {
 
 describe('Flutterwave Standard v3 adapter', () => {
   const enableMerchantSetupFixture = () => {
+    process.env.FLUTTERWAVE_ENVIRONMENT = 'sandbox';
+    delete process.env.FLW_ENVIRONMENT;
+    delete process.env.FLW_SANDBOX_SECRET_KEY;
+    delete process.env.FLUTTERWAVE_SANDBOX_SECRET_KEY;
     process.env.FLUTTERWAVE_MERCHANT_SETUP_ENABLED = 'true';
     process.env.FLUTTERWAVE_SECRET_KEY = 'sandbox-fixture-secret';
   };
@@ -38,11 +47,17 @@ describe('Flutterwave Standard v3 adapter', () => {
     delete process.env.PUBLIC_CHECKOUT_ENABLED;
     delete process.env.PUBLIC_FLUTTERWAVE_ENABLED;
     delete process.env.FLUTTERWAVE_SETTLEMENT_APPROVED;
+    delete process.env.ENABLE_FLUTTERWAVE_COLLECTIONS;
     delete process.env.FLUTTERWAVE_SECRET_KEY;
     expect(isFlutterwaveCheckoutEnabled()).toBe(false);
   });
 
   it('keeps merchant bank setup off unless the separate setup switch and secret exist', () => {
+    delete process.env.FLW_SANDBOX_SECRET_KEY;
+    delete process.env.FLW_LIVE_SECRET_KEY;
+    delete process.env.FLUTTERWAVE_SANDBOX_SECRET_KEY;
+    delete process.env.FLUTTERWAVE_PRODUCTION_SECRET_KEY;
+    process.env.FLUTTERWAVE_ENVIRONMENT = 'sandbox';
     delete process.env.FLUTTERWAVE_MERCHANT_SETUP_ENABLED;
     process.env.FLUTTERWAVE_SECRET_KEY = 'sandbox-fixture-secret';
     expect(isFlutterwaveMerchantSetupEnabled()).toBe(false);
@@ -60,17 +75,17 @@ describe('Flutterwave Standard v3 adapter', () => {
       return new Response(JSON.stringify({ status: 'success', data: { link: 'https://checkout.flutterwave.com/v3/hosted/pay/fixture' } }), { status: 200 });
     }) as typeof fetch;
     const checkout = await createFlutterwaveCheckout({
-      txRef: 'URA-order-attempt-1', amountKobo: 1150000, email: 'buyer@example.test',
+      txRef: 'URA-order-attempt-1', amountKobo: 1000000, email: 'buyer@example.test',
       redirectUrl: 'https://ura.example.test/payments/complete', storeName: 'Test Store', orderId: 'order-id',
-      subaccountId: 'approved-seller-test', platformChargeKobo: 115000,
+      subaccountId: 'approved-seller-test', platformChargeKobo: 15000,
     }, fetcher);
 
-    expect(sent.amount).toBe('11500.00');
+    expect(sent.amount).toBe('10000.00');
     expect(sent.currency).toBe('NGN');
     expect(sent.tx_ref).toBe('URA-order-attempt-1');
     expect(sent.payment_options).toBe('card');
     expect(sent.session_duration).toBe(30);
-    expect(sent.subaccounts).toEqual([{ id: 'approved-seller-test', transaction_charge_type: 'flat', transaction_charge: 1150 }]);
+    expect(sent.subaccounts).toEqual([{ id: 'approved-seller-test', transaction_charge_type: 'flat', transaction_charge: 150 }]);
     expect(checkout.txRef).toBe('URA-order-attempt-1');
   });
 
@@ -109,6 +124,7 @@ describe('Flutterwave Standard v3 adapter', () => {
 
   it('lists Nigerian banks and resolves an account using server credentials', async () => {
     enableMerchantSetupFixture();
+    process.env.FLW_SANDBOX_SECRET_KEY = '';
     const calls: { url: string; init?: RequestInit }[] = [];
     const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
       calls.push({ url: String(url), ...(init ? { init } : {}) });
@@ -123,6 +139,44 @@ describe('Flutterwave Standard v3 adapter', () => {
     expect(calls[1].url).toBe('https://api.flutterwave.com/v3/accounts/resolve');
     expect(JSON.parse(String(calls[1].init?.body))).toEqual({ account_number: '0123456789', account_bank: '044' });
     expect((calls[1].init?.headers as Record<string, string>).Authorization).toBe('Bearer sandbox-fixture-secret');
+  });
+
+  it('accepts FLW environment credential aliases while keeping sandbox and live keys separate', async () => {
+    enableMerchantSetupFixture();
+    process.env.FLW_ENVIRONMENT = 'sandbox';
+    process.env.FLW_SANDBOX_SECRET_KEY = 'new-sandbox-key';
+    process.env.FLW_LIVE_SECRET_KEY = 'new-live-key';
+    process.env.FLW_SANDBOX_ACCOUNT_ID = 'sandbox-account';
+    process.env.FLW_LIVE_ACCOUNT_ID = 'live-account';
+    process.env.FLUTTERWAVE_SECRET_KEY = '';
+    let authorization = '';
+    const fetcher = (async (_url: string | URL | Request, init?: RequestInit) => {
+      authorization = String((init?.headers as Record<string, string>)?.Authorization || '');
+      return new Response(JSON.stringify({ status: 'success', data: [] }), { status: 200 });
+    }) as typeof fetch;
+    await expect(listFlutterwaveBanks(fetcher)).resolves.toEqual([]);
+    expect(authorization).toBe('Bearer new-sandbox-key');
+  });
+
+  it('retries a transient idempotent lookup but never retries subaccount creation', async () => {
+    enableMerchantSetupFixture();
+    let reads = 0;
+    const listFetcher = (async () => {
+      reads += 1;
+      return reads === 1
+        ? new Response('{}', { status: 503 })
+        : new Response(JSON.stringify({ status: 'success', data: [] }), { status: 200 });
+    }) as typeof fetch;
+    await expect(listFlutterwaveBanks(listFetcher)).resolves.toEqual([]);
+    expect(reads).toBe(2);
+
+    let writes = 0;
+    const createFetcher = (async () => {
+      writes += 1;
+      return new Response('{}', { status: 503 });
+    }) as typeof fetch;
+    await expect(createFlutterwaveSubaccount({ accountBank: '044', accountNumber: '0123456789', businessName: 'Test Store', businessEmail: 'store@example.test', businessMobile: '08000000000' }, createFetcher)).rejects.toThrow('Flutterwave request failed (503).');
+    expect(writes).toBe(1);
   });
 
   it('reuses a matching subaccount or creates one with no default platform commission', async () => {

@@ -1,3 +1,8 @@
+jest.mock('@/models/account-details-model', () => ({ AccountDetails: { findOne: jest.fn().mockResolvedValue(null) } }));
+jest.mock('@/models/wallet-model', () => ({ Wallet: { updateOne: jest.fn(), findById: jest.fn() } }));
+jest.mock('@/models/wallet-onboarding-model', () => ({ WalletOnboarding: { findOne: jest.fn(), updateOne: jest.fn() } }));
+jest.mock('@/models/wallet-profile-model', () => ({ WalletProfile: { updateOne: jest.fn() } }));
+
 import { User } from '@/models/user-model';
 import Order from '@/models/order-model';
 import * as nuvion from '@/services/nuvion.service';
@@ -40,7 +45,7 @@ describe('Nuvion account-details.updated', () => {
       payload: { event: 'account_details.updated', data: {
         id: 'detail-1', account_id: 'account-1', entity_id: 'child-1', status: 'active',
       } },
-    } as any)).rejects.toThrow('not ready for NGN collection');
+    } as any)).rejects.toThrow('account_details not active');
     expect(userUpdate).not.toHaveBeenCalled();
   });
 });
